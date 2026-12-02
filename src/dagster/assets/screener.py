@@ -10,7 +10,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
-from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, deduplicate, removed_cohorts, split_current_and_history, summary
+from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, removed_cohorts, split_current_and_history, summary
 from lakehouse.enrichment import PropertyEnricher
 
 
@@ -195,7 +195,7 @@ def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult
     s3 = _s3()
     bronze = s3.get_object(Bucket=os.environ["S3_BUCKET"],
                            Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
-    rows = [json.loads(line) for line in bronze.decode("utf-8").splitlines() if line]
+    rows = decode_bronze_listings(bronze)
     current_rows, _ = split_current_and_history(rows)
     dataset = deduplicate(current_rows)
     enricher = PropertyEnricher(
@@ -227,7 +227,7 @@ def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
     s3 = _s3()
     bronze = s3.get_object(Bucket=os.environ["S3_BUCKET"],
                            Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
-    rows = [json.loads(line) for line in bronze.decode("utf-8").splitlines() if line]
+    rows = decode_bronze_listings(bronze)
     current_rows, history_rows = split_current_and_history(rows)
     historical = deduplicate(history_rows)
     dataset = deduplicate(current_rows)
