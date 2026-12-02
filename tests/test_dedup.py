@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 import unittest
 
@@ -18,6 +19,11 @@ def row(listing_id, **changes):
 
 
 class DedupTests(unittest.TestCase):
+    def test_bronze_ndjson_preserves_unicode_line_breaks_in_descriptions(self):
+        rows = [row("first", description="Angebot\u0085zum\u2028Haus\u2029mit\nGarten"), row("second")]
+        payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows).encode("utf-8")
+        self.assertEqual(dedup.decode_bronze_listings(payload), rows)
+
     def test_manual_house_title_contributes_without_classifying_apartments(self):
         rows = [
             row(1, title="Einfamilienhaus mit Garten", manual_import=True, price="300000",

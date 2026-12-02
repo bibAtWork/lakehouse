@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from itertools import combinations
+import json
 from statistics import mean, median
 import re
 import unicodedata
@@ -22,6 +23,11 @@ REGION_POSTAL_PREFIXES = {
     "Stuttgarter Speckgürtel": {str(prefix) for prefix in range(707, 716)},
 }
 HOUSE_TYPES = {"detached_house", "semi_detached_house", "multi_family_house", "terraced_house", "house_unspecified"}
+
+
+def decode_bronze_listings(payload):
+    """Split NDJSON on its record delimiter, preserving Unicode inside descriptions."""
+    return [json.loads(line) for line in payload.split(b"\n") if line.strip()]
 
 
 def classify_title_property_type(row):
