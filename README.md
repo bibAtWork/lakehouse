@@ -15,6 +15,8 @@ Silver keeps the original asking price and living area and adds `price_per_sqm_q
 
 `screener_bronze_refresh` archives the screener at 03:00 UTC. `screener_llm_refresh` fills the enrichment cache at 03:15 and every three hours through 21:15 UTC. `screener_bi_refresh` builds Silver and Gold at 04:00 UTC; later LLM results enter the next daily BI snapshot. The screener remains the sole property-site collector. The lakehouse keeps dated snapshots so BI history does not depend on the metrics retention window.
 
+To recover missed runs, execute `python -m lakehouse.assets.screener_backfill FIRST LAST` in the Dagster daemon environment with the first and last UTC dates in `YYYY-MM-DD` form. Review the dry-run listing, then use `--apply` to write the dated objects and publish the historical samples at each Bronze archive timestamp. Reconstructed snapshots record their Bronze source and omit historical LLM outcomes. The live publication timestamp and current Gold object are reserved for the scheduled pipeline.
+
 Silver can fill `property_type`, `build_year`, `living_area_m2`, `plot_area_m2`, `rooms`,
 `energy_class`, `end_energy_consumption_kwh_m2a`, `primary_energy_carrier`, and explicit
 property-address fields. The property type uses `detached_house`, `semi_detached_house`,
