@@ -33,7 +33,7 @@ def _s3():
     )
 
 
-def _publish_metrics(summary_data, history_data=None, previous_history=None):
+def _publish_metrics(summary_data, history_data=None, previous_history=None, *, reconstructed_at=None):
     endpoint = os.environ.get("VM_IMPORT_URL")
     if not endpoint:
         return
@@ -63,8 +63,12 @@ def _publish_metrics(summary_data, history_data=None, previous_history=None):
         "new_properties_24h": summary_data["new_properties_24h"],
         "average_asking_house_price_last_12m_eur": (history_data or summary_data)["average_asking_house_price_last_12m_eur"],
         "asking_house_price_last_12m_properties": (history_data or summary_data)["asking_house_price_last_12m_properties"],
-        "snapshot_timestamp_seconds": datetime.now(timezone.utc).timestamp(),
     }
+    if reconstructed_at is None:
+        metrics["snapshot_timestamp_seconds"] = datetime.now(timezone.utc).timestamp()
+    else:
+        # Cache state and enrichment outcomes from the original day are unknown.
+        metrics = {name: value for name, value in metrics.items() if not name.startswith("llm_")}
     lines = [f"lakehouse_screener_{name} {value}" for name, value in metrics.items()
              if value is not None]
     for row in summary_data["by_city"]:
@@ -158,6 +162,9 @@ def _publish_metrics(summary_data, history_data=None, previous_history=None):
                 labels = ",".join(f'{name}="{label(row[name])}"' for name in label_names)
                 lines.append(f'lakehouse_screener_historical_{group}_median_eur{{{labels}}} 0')
                 lines.append(f'lakehouse_screener_historical_{group}_properties{{{labels}}} 0')
+    if reconstructed_at is not None:
+        timestamp_ms = int(reconstructed_at.timestamp() * 1000)
+        lines = [f"{line} {timestamp_ms}" for line in lines]
     request = Request(endpoint, data=("\n".join(lines) + "\n").encode("utf-8"),
                       headers={"Content-Type": "text/plain"}, method="POST")
     with urlopen(request, timeout=15) as response:
@@ -220,40 +227,34 @@ def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult
     })
 
 
-@asset(group_name="real_estate", deps=[screener_bronze])
-def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
-    """Deduplicate verified history separately from the current inventory."""
-    day = datetime.now(timezone.utc).date().isoformat()
-    s3 = _s3()
-    bronze = s3.get_object(Bucket=os.environ["S3_BUCKET"],
-                           Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
-    rows = decode_bronze_listings(bronze)
+def build_silver(rows, snapshot_at, enricher=None):
     current_rows, history_rows = split_current_and_history(rows)
     historical = deduplicate(history_rows)
     dataset = deduplicate(current_rows)
-    enricher = PropertyEnricher(s3, os.environ["S3_BUCKET"], cache_only=True)
-    dataset["listings"] = [annotate_price_per_sqm(enricher.enrich(row))
+    enrich = enricher.enrich if enricher else lambda row: row
+    dataset["listings"] = [annotate_price_per_sqm(enrich(row))
                            for row in dataset["listings"]]
     completed = sum((row.get("llm_enrichment") or {}).get("status") == "completed"
                     for row in dataset["listings"])
     accepted = sum(bool((row.get("llm_evidence") or {}).get("quotes"))
                    for row in dataset["listings"])
-    dataset = {"algorithm_version": 2, "snapshot_at": datetime.now(timezone.utc).isoformat(),
+    dataset = {"algorithm_version": 2, "snapshot_at": snapshot_at.isoformat(),
                "source_count": dataset["source_count"],
                "unique_count": dataset["unique_count"],
                "duplicate_count": dataset["duplicate_count"],
-               "llm_quota_skipped_properties": enricher.quota_skipped,
-               "llm_budget_skipped_properties": enricher.budget_skipped,
-               "llm_time_skipped_properties": enricher.time_skipped,
-               "llm_cache_pending_properties": enricher.cache_pending,
-               "llm_eligible_properties": enricher.eligible_rows,
-               "llm_cache_hits": enricher.cache_hits,
-               "llm_successful_calls": enricher.successful_calls,
-               "llm_failed_calls": enricher.failed_calls,
-               "llm_completed_properties": completed,
-               "llm_accepted_fact_properties": accepted,
                "listings": dataset["listings"],
                "match_evidence": dataset["match_evidence"]}
+    if enricher:
+        dataset.update(llm_quota_skipped_properties=enricher.quota_skipped,
+                       llm_budget_skipped_properties=enricher.budget_skipped,
+                       llm_time_skipped_properties=enricher.time_skipped,
+                       llm_cache_pending_properties=enricher.cache_pending,
+                       llm_eligible_properties=enricher.eligible_rows,
+                       llm_cache_hits=enricher.cache_hits,
+                       llm_successful_calls=enricher.successful_calls,
+                       llm_failed_calls=enricher.failed_calls,
+                       llm_completed_properties=completed,
+                       llm_accepted_fact_properties=accepted)
     enriched_types = {row["listing_id"]: row["property_type"] for row in dataset["listings"]
                       if row.get("property_type")}
     for row in historical["listings"]:
@@ -261,9 +262,21 @@ def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
             row["property_type"] = enriched_types[row["listing_id"]]
             row["property_type_source"] = "llm_evidence"
     historical["listings"] = [classify_title_property_type(row) for row in historical["listings"]]
-    historical_summary = summary(historical)
+    historical_summary = summary(historical, as_of=dataset["snapshot_at"])
     historical_summary["manual_imported_listings"] = len(rows) - len(current_rows)
     dataset["historical_summary"] = historical_summary
+    return dataset
+
+
+@asset(group_name="real_estate", deps=[screener_bronze])
+def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
+    """Deduplicate verified history separately from the current inventory."""
+    day = datetime.now(timezone.utc).date().isoformat()
+    s3 = _s3()
+    bronze = s3.get_object(Bucket=os.environ["S3_BUCKET"],
+                           Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
+    enricher = PropertyEnricher(s3, os.environ["S3_BUCKET"], cache_only=True)
+    dataset = build_silver(decode_bronze_listings(bronze), datetime.now(timezone.utc), enricher)
     key = f"silver/screener/date={day}/properties.json"
     body = json.dumps(dataset, ensure_ascii=False).encode("utf-8")
     s3.put_object(Bucket=os.environ["S3_BUCKET"], Key=key, Body=body,
@@ -279,14 +292,25 @@ def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
         "llm_failed_calls": enricher.failed_calls,
         "llm_cache_hits": enricher.cache_hits,
         "llm_eligible_properties": enricher.eligible_rows,
-        "llm_completed_properties": completed,
-        "llm_accepted_fact_properties": accepted,
+        "llm_completed_properties": dataset["llm_completed_properties"],
+        "llm_accepted_fact_properties": dataset["llm_accepted_fact_properties"],
         "llm_quota_skipped_properties": enricher.quota_skipped,
         "llm_budget_skipped_properties": enricher.budget_skipped,
         "llm_time_skipped_properties": enricher.time_skipped,
         "llm_cache_pending_properties": enricher.cache_pending,
         "object": MetadataValue.text(key),
     })
+
+
+def build_gold(silver):
+    current_summary = summary(silver, as_of=silver["snapshot_at"])
+    historical_summary = silver.get("historical_summary")
+    if historical_summary:
+        for key in ("average_asking_house_price_last_12m_eur", "asking_house_price_last_12m_properties"):
+            current_summary[key] = historical_summary[key]
+    return {"algorithm_version": silver["algorithm_version"],
+            "snapshot_at": silver["snapshot_at"], "summary": current_summary,
+            "historical_summary": historical_summary}
 
 
 @asset(group_name="real_estate", deps=[screener_silver])
@@ -296,14 +320,7 @@ def screener_gold(context: AssetExecutionContext) -> MaterializeResult:
     s3 = _s3()
     silver = json.loads(s3.get_object(Bucket=os.environ["S3_BUCKET"],
         Key=f"silver/screener/date={day}/properties.json")["Body"].read())
-    current_summary = summary(silver)
-    historical_summary = silver.get("historical_summary")
-    if historical_summary:
-        for key in ("average_asking_house_price_last_12m_eur", "asking_house_price_last_12m_properties"):
-            current_summary[key] = historical_summary[key]
-    kpis = {"algorithm_version": silver["algorithm_version"],
-            "snapshot_at": silver["snapshot_at"], "summary": current_summary,
-            "historical_summary": historical_summary}
+    kpis = build_gold(silver)
     try:
         previous = json.loads(s3.get_object(Bucket=os.environ["S3_BUCKET"],
             Key="gold/screener/current.json")["Body"].read()).get("historical_summary")
