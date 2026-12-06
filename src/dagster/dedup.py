@@ -71,6 +71,31 @@ def _street(value):
     return street + "asse" if street and street.endswith("str") else street
 
 
+_GERMAN_STATES = {_text(state) for state in (
+    "Baden-Württemberg", "Bayern", "Berlin", "Brandenburg", "Bremen", "Hamburg",
+    "Hessen", "Mecklenburg-Vorpommern", "Niedersachsen", "Nordrhein-Westfalen",
+    "Rheinland-Pfalz", "Saarland", "Sachsen", "Sachsen-Anhalt", "Schleswig-Holstein",
+    "Thüringen",
+)}
+
+
+def _city(value):
+    if not value:
+        return None
+    parts = re.split(r"\s+[-–—]\s+", str(value), maxsplit=1)
+    return _text(parts[1] if len(parts) == 2 and _text(parts[0]) in _GERMAN_STATES else value)
+
+
+def _postcode(value):
+    match = re.fullmatch(r"(?:PLZ\s+|DE?\s*-\s*)?([0-9]{5})", str(value).strip(), re.I)
+    return match[1] if match else None
+
+
+def _house_number(value):
+    match = re.fullmatch(r"([0-9]+)\s*([a-z]?)", str(value).strip().lower())
+    return match[1] + match[2] if match else None
+
+
 _FULL_ADDRESS = re.compile(
     r"^\s*(?P<street>[^,\d]+?)\s+(?P<number>\d+\s*[a-zA-Z]?)\s*,\s*"
     r"(?P<postal>\d{5})\s+(?P<city>[^,]+)(?:,|$)"
@@ -85,8 +110,8 @@ def clean_record(row):
             result[field] = result[field].strip() or None
     match = _FULL_ADDRESS.match(result.get("address_text") or "")
     if match and (result.get("postal_code") is None or
-                  _text(result["postal_code"]) == _text(match["postal"])) and (
-                      result.get("city") is None or _text(result["city"]) == _text(match["city"])):
+                  _postcode(result["postal_code"]) == match["postal"]) and (
+                      result.get("city") is None or _city(result["city"]) == _city(match["city"])):
         result["street"] = result.get("street") or match["street"].strip()
         result["house_number"] = result.get("house_number") or match["number"].replace(" ", "")
         result["postal_code"] = result.get("postal_code") or match["postal"]
@@ -140,34 +165,31 @@ def _timestamp(value):
         return None
 
 
-def _place(left, right):
-    city_left, city_right = _text(left.get("city")), _text(right.get("city"))
-    post_left, post_right = _text(left.get("postal_code")), _text(right.get("postal_code"))
-    if city_left and city_right and city_left != city_right:
-        return False
-    if post_left and post_right and post_left != post_right:
-        return False
-    return bool((city_left and city_left == city_right) or
-                (post_left and post_left == post_right))
-
-
 def match_reason(left, right):
-    """Exact price AND full logical address OR at least three populated equal attributes."""
+    """Check explicit location conflicts before comparing same-price listings."""
     price = _number(left.get("price"))
     if price is None or price != _number(right.get("price")):
         return None
-    if all(normalizer(left.get(field)) is not None and
-           normalizer(left.get(field)) == normalizer(right.get(field))
-           for field, normalizer in (("city", _text), ("street", _street),
-                                     ("house_number", _text))):
-        return "address"
+    post_left, post_right = _postcode(left.get("postal_code")), _postcode(right.get("postal_code"))
+    if post_left and post_right and post_left != post_right:
+        return None
+    city_left, city_right = _city(left.get("city")), _city(right.get("city"))
+    street_left = (_street(left.get("street")), _house_number(left.get("house_number")))
+    street_right = (_street(right.get("street")), _house_number(right.get("house_number")))
+    if all(street_left) and all(street_right):
+        if street_left != street_right:
+            return None
+        if city_left and city_left == city_right:
+            return "address"
+    same_place = (city_left == city_right if city_left and city_right
+                  else post_left is not None and post_left == post_right)
     equal = (
         _text(left.get("title")) is not None and _text(left.get("title")) == _text(right.get("title")),
         _number(left.get("living_area_m2")) is not None and
         _number(left.get("living_area_m2")) == _number(right.get("living_area_m2")),
         _number(left.get("plot_area_m2")) is not None and
         _number(left.get("plot_area_m2")) == _number(right.get("plot_area_m2")),
-        _place(left, right),
+        same_place,
         _number(left.get("build_year")) is not None and
         _number(left.get("build_year")) == _number(right.get("build_year")),
     )
@@ -178,14 +200,14 @@ def _tokens(row):
     price = _number(row.get("price"))
     if price is None:
         return []
-    city, street, house = (_text(row.get("city")), _street(row.get("street")),
-                           _text(row.get("house_number")))
+    city, street, house = (_city(row.get("city")), _street(row.get("street")),
+                           _house_number(row.get("house_number")))
     tokens = [(price, "address", city, street, house)] if all((city, street, house)) else []
     attributes = {
         "title": [_text(row.get("title"))],
         "living": [_number(row.get("living_area_m2"))],
         "plot": [_number(row.get("plot_area_m2"))],
-        "place": [_text(row.get("city")), _text(row.get("postal_code"))],
+        "place": [city, _postcode(row.get("postal_code"))],
         "year": [_number(row.get("build_year"))],
     }
     present = {key: set(value) - {None} for key, value in attributes.items()}
@@ -219,9 +241,6 @@ def deduplicate(rows):
                     parents[root(index)] = root(previous)
                     evidence.append({"left": rows[previous]["listing_id"],
                                      "right": row["listing_id"], "reason": reason})
-            # Full address equality is already sufficient; one representative is enough.
-            if token[1] == "address" and seen[token]:
-                continue
             seen[token].append(index)
     groups = defaultdict(list)
     for index, row in enumerate(rows):
