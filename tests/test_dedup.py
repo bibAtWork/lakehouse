@@ -130,6 +130,45 @@ class DedupTests(unittest.TestCase):
         self.assertIsNone(dedup.match_reason(row(1), row(2, title="Other", plot_area_m2=None,
                                                  city="Berlin", postal_code="10115")))
 
+    def test_normalized_location_matches_without_rewriting_the_source_address(self):
+        left = row(1, city="Baden-Württemberg - Haigerloch", postal_code="72401",
+                   street="Gartenstr.", house_number="12 A")
+        right = row(2, city="Haigerloch", postal_code="DE-72401", title="Other",
+                    street="Gartenstraße", house_number="12a", living_area_m2=None,
+                    plot_area_m2=None, build_year=None)
+        result = dedup.deduplicate([left, right])
+        self.assertEqual(result["duplicate_count"], 1)
+        self.assertEqual(result["match_evidence"][0]["reason"], "address")
+        self.assertEqual(result["listings"][0]["city"], "Baden-Württemberg - Haigerloch")
+
+    def test_explicit_postcode_and_house_suffix_conflicts_veto_other_exact_matches(self):
+        left = row(1, street="Gartenstr.", house_number="12 A", postal_code="72764")
+        for right in (
+            row(2, street="Gartenstraße", house_number="12a", postal_code="72766"),
+            row(3, street="Gartenstraße", house_number="12b", postal_code="72764"),
+            row(4, street=None, house_number=None, postal_code="72766"),
+        ):
+            with self.subTest(listing_id=right["listing_id"]):
+                self.assertIsNone(dedup.match_reason(left, right))
+                self.assertEqual(dedup.deduplicate([left, right])["duplicate_count"], 0)
+
+    def test_a_postcode_conflict_does_not_hide_a_later_valid_address_match(self):
+        rows = [row(i, street="Gartenstr.", house_number="12a", postal_code=postal,
+                    title=f"Title {i}", living_area_m2=None, plot_area_m2=None, build_year=None)
+                for i, postal in enumerate(("72764", "72766", "72766"), 1)]
+        result = dedup.deduplicate(rows)
+        self.assertEqual(result["duplicate_count"], 1)
+        self.assertEqual(result["match_evidence"], [{"left": 2, "right": 3, "reason": "address"}])
+
+    def test_full_address_can_fill_missing_components_with_a_state_prefixed_city(self):
+        raw = row(1, city="Sachsen – Dresden", postal_code="PLZ 01067", street=None,
+                  house_number=None, address_text="Gartenstraße 12 a, 01067 Dresden")
+        right = row(2, city="Dresden", postal_code="01067", street="Gartenstr.",
+                    house_number="12a", title=None, living_area_m2=None,
+                    plot_area_m2=None, build_year=None)
+        self.assertEqual(dedup.deduplicate([raw, right])["match_evidence"][0]["reason"], "address")
+        self.assertEqual(dedup.clean_record(raw)["postal_code"], "PLZ 01067")
+
     def test_transitive_groups_and_gold_kpis(self):
         rows = [row(1, street="Hauptstr.", house_number="3", build_year=None),
                 row(2, street="Hauptstr.", house_number="3", title="Other", plot_area_m2=None),

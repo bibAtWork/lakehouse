@@ -238,7 +238,7 @@ def build_silver(rows, snapshot_at, enricher=None):
                     for row in dataset["listings"])
     accepted = sum(bool((row.get("llm_evidence") or {}).get("quotes"))
                    for row in dataset["listings"])
-    dataset = {"algorithm_version": 2, "snapshot_at": snapshot_at.isoformat(),
+    dataset = {"algorithm_version": 3, "snapshot_at": snapshot_at.isoformat(),
                "source_count": dataset["source_count"],
                "unique_count": dataset["unique_count"],
                "duplicate_count": dataset["duplicate_count"],
