@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 
 from lakehouse.assets.screener import _publish_metrics, _s3, build_gold, build_silver
 from lakehouse.dedup import decode_bronze_listings
+from lakehouse.offers import compare_gold, offer_review
 
 
 def get_optional(s3, bucket, key):
@@ -59,24 +60,58 @@ def rebuild(s3, bucket, day, *, apply=False):
     return f"{'published' if apply else 'validated'} {gold['summary']['unique_properties']} properties"
 
 
+def compare_day(s3, bucket, day, previous, review_limit):
+    bronze_key = f"bronze/screener/date={day}/listings.jsonl"
+    bronze = get_optional(s3, bucket, bronze_key)
+    if bronze is None:
+        return {"date": str(day), "status": "missing Bronze"}, previous
+    rows = decode_bronze_listings(bronze["Body"].read())
+    archived = get_optional(s3, bucket, f"silver/screener/date={day}/properties.json")
+    published = json.load(archived["Body"]) if archived else None
+    observed_at = (datetime.fromisoformat(published["snapshot_at"]) if published
+                   else bronze["LastModified"].astimezone(timezone.utc))
+    baseline = build_silver(rows, observed_at, track_offers=False)
+    candidate = build_silver(rows, observed_at, previous_ids=previous)
+    return {
+        "date": str(day), "status": "compared", "bronze_rows": len(rows),
+        "price_history_offers": sum(bool(row.get("price_history")) for row in rows),
+        "published_algorithm": published.get("algorithm_version") if published else None,
+        "baseline_algorithm": baseline["algorithm_version"], "candidate_algorithm": candidate["algorithm_version"],
+        **compare_gold(build_gold(baseline), build_gold(candidate)),
+        "review": offer_review(rows, baseline, candidate, published, review_limit),
+    }, candidate["offer_identities"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("first", type=date.fromisoformat)
     parser.add_argument("last", type=date.fromisoformat)
-    parser.add_argument("--apply", action="store_true", help="write dated objects and historical metrics")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true", help="write dated objects and historical metrics")
+    mode.add_argument("--compare", action="store_true", help="compare v3 with v4 in memory, without publishing")
+    parser.add_argument("--review-limit", type=int, default=5, help="maximum groups, pairs, and listing IDs per review sample")
     args = parser.parse_args()
     today = datetime.now(timezone.utc).date()
-    if not args.first <= args.last < today:
+    latest = today if args.compare else today - timedelta(days=1)
+    if not args.first <= args.last <= latest:
         parser.error("enter an ordered range of past UTC dates")
+    if not 1 <= args.review_limit <= 20:
+        parser.error("review limit must be between 1 and 20")
     if args.apply and not os.getenv("VM_IMPORT_URL"):
         parser.error("VM_IMPORT_URL is required for --apply")
     s3 = _s3()
     missing = False
+    previous = {}
     for offset in range((args.last - args.first).days + 1):
         day = args.first + timedelta(days=offset)
-        result = rebuild(s3, os.environ["S3_BUCKET"], day, apply=args.apply)
-        print(f"{day} {result}", flush=True)
-        missing |= result == "missing Bronze"
+        if args.compare:
+            report, previous = compare_day(s3, os.environ["S3_BUCKET"], day, previous, args.review_limit)
+            print(json.dumps(report), flush=True)
+            missing |= report["status"] == "missing Bronze"
+        else:
+            result = rebuild(s3, os.environ["S3_BUCKET"], day, apply=args.apply)
+            print(f"{day} {result}", flush=True)
+            missing |= result == "missing Bronze"
     return int(missing)
 
 

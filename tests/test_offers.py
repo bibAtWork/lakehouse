@@ -59,3 +59,28 @@ class OfferTests(unittest.TestCase):
         source_offers = offers.price_offers(dataset, rows, AS_OF)
         self.assertEqual(source_offers["4"]["price_history"][0]["source"], "bronze_snapshot")
         self.assertEqual(dataset["listings"][0]["price_listing_id"], 7)
+
+    def test_replay_review_reports_split_postcodes_and_leaves_new_cross_price_pairs_for_review(self):
+        rows = [row(4, street="Gartenstraße", house_number="12a"),
+                row(7, street="Gartenstraße", house_number="12a", price="410000"),
+                row(9, street="Gartenstraße", house_number="12a", postal_code="71112")]
+        candidate = dedup.deduplicate(rows)
+        published = {"listings": [{"sources": [{"listing_id": 4}, {"listing_id": 9}]}]}
+        report = offers.offer_review(rows, candidate, candidate, published)
+        self.assertTrue(report["published_largest_group"][0]["conflicting_postcodes"])
+        self.assertEqual(report["published_largest_group"][0]["candidate_subgroups"], [1, 1])
+        self.assertEqual(report["different_price_review_sample"], [["4", "7"]])
+
+    def test_replay_compares_regional_median_and_cohort_size(self):
+        rows = [row(4, postal_code="72764", first_seen_at="2026-12-06T08:00:00Z"),
+                row(7, postal_code="72764", first_seen_at="2026-12-06T08:00:00Z", price="410000")]
+        old = dedup.deduplicate(rows)
+        new = dedup.deduplicate([rows[0], {**rows[1], "price": "400000"}])
+        golds = []
+        for dataset in (old, new):
+            summary = dedup.summary(dataset, as_of=AS_OF.isoformat())
+            golds.append({"summary": summary, "historical_summary": summary})
+        changes = offers.compare_gold(*golds)
+        self.assertEqual(changes["kpis"]["unique_properties"], {"before": 2, "after": 1})
+        self.assertEqual(changes["regional_median_changes"][0]["region"], "Reutlingen")
+        self.assertEqual(changes["regional_median_changes"][0]["after"]["count"], 1)

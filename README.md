@@ -29,6 +29,14 @@ predates the price export labels its available prices as `bronze_snapshot` obser
 
 To recover missed runs, execute `python -m lakehouse.assets.screener_backfill FIRST LAST` in the Dagster daemon environment with the first and last UTC dates in `YYYY-MM-DD` form. Review the dry-run listing, then use `--apply` to write the dated objects and publish the historical samples at each Bronze archive timestamp. Reconstructed snapshots record their Bronze source and omit historical LLM outcomes. The live publication timestamp and current Gold object are reserved for the scheduled pipeline.
 
+Use `python -m lakehouse.assets.screener_backfill FIRST LAST --compare` for a read-only replay.
+It compares v3 and v4 on identical Bronze records without Gemini, carries v4 identities across
+the selected days, and reports changes to KPI counts and regional price-per-square-metre
+medians. Compare the largest published group with its candidate groups and review the sampled
+accepted and different-price matches in the screener. The report includes only internal IDs
+and aggregate evidence. An older archive without exact price events can test daily snapshot
+behavior. It cannot verify price changes that took place between those snapshots.
+
 Silver can fill `property_type`, `build_year`, `living_area_m2`, `plot_area_m2`, `rooms`,
 `energy_class`, `end_energy_consumption_kwh_m2a`, `primary_energy_carrier`, and explicit
 property-address fields. The property type uses `detached_house`, `semi_detached_house`,
