@@ -25,6 +25,15 @@ REGION_POSTAL_PREFIXES = {
 }
 HOUSE_TYPES = {"detached_house", "semi_detached_house", "multi_family_house", "terraced_house", "house_unspecified"}
 AREA_FACTOR = Decimal("1.02")
+REPOST_MIN_DISTINCT_WORDS = 45
+PROJECT_OFFER = re.compile(
+    r"\b(?:projektiert\w*|projektierung\w*|musterh(?:aus|äuser)\w*|"
+    r"beispielh(?:aus|äuser)\w*|planungsbeispiel\w*|ausbauhaus\w*|"
+    r"fertighaus\w*|neubauprojekt\w*|noch zu bauen|frei planbar|"
+    r"bauen sie|wir bauen|beispielbild\w*|beispielhafte darstellung|"
+    r"fertigstellung[^.!?\n]{0,80}\b(?:geplant|vorgesehen|voraussichtlich))\b",
+    re.I,
+)
 
 
 def decode_bronze_listings(payload):
@@ -282,7 +291,13 @@ def has_conflict(left, right):
     return any(a is not None and b is not None and a != b for a, b in zip(left, right))
 
 
-def verified_groups(rows, previous_ids, address_history):
+def repost_description(value):
+    """Keep the text and numbers while normalizing surface formatting."""
+    words = tuple(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", value or "").casefold()))
+    return words if len(set(words)) >= REPOST_MIN_DISTINCT_WORDS else None
+
+
+def verified_groups(rows, previous_ids, address_history, allow_reposts):
     """Resolve strong address matches first, then mutually unique house matches."""
     addresses = [matching_address(row, address_history) for row in rows]
     kinds = [matching_type(row) for row in rows]
@@ -301,7 +316,7 @@ def verified_groups(rows, previous_ids, address_history):
             index = parents[index]
         return index
 
-    def conflict(i, j):
+    def conflict(i, j, *, ignore_rooms=False):
         if has_conflict(addresses[i], addresses[j]):
             return True
         if kinds[i] == "apartment" or kinds[j] == "apartment":
@@ -310,16 +325,18 @@ def verified_groups(rows, previous_ids, address_history):
         if kinds[i] not in HOUSE_TYPES and kinds[j] not in HOUSE_TYPES:
             return False
         types = {kinds[i], kinds[j]} - {None, "house_unspecified"}
-        return (len(types) > 1 or has_conflict(facts[i], facts[j])
+        fact_start = int(ignore_rooms)
+        return (len(types) > 1 or has_conflict(facts[i][fact_start:], facts[j][fact_start:])
                 or any(a is not None and b is not None and not close_area(a, b)
                        for a, b in ((living[i], living[j]), (plots[i], plots[j]))))
 
-    def compatible(i, j):
-        return all(not conflict(a, b) for a in groups[root(i)] for b in groups[root(j)])
+    def compatible(i, j, *, ignore_rooms=False):
+        return all(not conflict(a, b, ignore_rooms=ignore_rooms)
+                   for a in groups[root(i)] for b in groups[root(j)])
 
-    def join(i, j, reason):
+    def join(i, j, reason, *, ignore_rooms=False):
         left, right = sorted((root(i), root(j)))
-        if left == right or not compatible(i, j):
+        if left == right or not compatible(i, j, ignore_rooms=ignore_rooms):
             return
         parents[right] = left
         groups[left].extend(groups.pop(right))
@@ -381,6 +398,27 @@ def verified_groups(rows, previous_ids, address_history):
         if candidates[a] == {b} and candidates[b] == {a} and len(links) == 1:
             join(*links[0], "house_areas")
 
+    if allow_reposts:
+        reposts = defaultdict(list)
+        for postcode, indexes in by_postcode.items():
+            for i in indexes:
+                row = rows[i]
+                provider, year = row.get("provider"), facts[i][1]
+                if provider and year and year > 0 and (description := repost_description(row.get("description"))):
+                    reposts[provider, postcode, year, description].append(i)
+        for indexes in reposts.values():
+            roots = {root(i) for i in indexes}
+            if len(roots) < 2:
+                continue
+            members = [i for group in roots for i in groups[group]]
+            if any(PROJECT_OFFER.search(f"{rows[i].get('title') or ''}\n{rows[i].get('description') or ''}")
+                   for i in members):
+                continue
+            if any(not compatible(a, b, ignore_rooms=True) for a, b in combinations(sorted(roots), 2)):
+                continue
+            for i in indexes[1:]:
+                join(indexes[0], i, "same_portal_repost", ignore_rooms=True)
+
     return {key: [rows[i] for i in indexes] for key, indexes in groups.items()}, evidence
 
 
@@ -428,14 +466,14 @@ def legacy_groups(rows, previous_ids):
     return groups, evidence
 
 
-def deduplicate(rows, previous_ids=None, *, address_history=None):
+def deduplicate(rows, previous_ids=None, *, address_history=None, allow_reposts=True):
     rows = [clean_record(row) for row in rows]
     if address_history is None:
         groups, evidence = legacy_groups(rows, previous_ids)
     else:
         # Candidate order stays stable when the input is paginated or replayed.
         rows.sort(key=lambda row: int(row["listing_id"]))
-        groups, evidence = verified_groups(rows, previous_ids or {}, address_history)
+        groups, evidence = verified_groups(rows, previous_ids or {}, address_history, allow_reposts)
     properties = []
     for members in groups.values():
         def priority(row):

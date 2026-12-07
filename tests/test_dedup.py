@@ -18,7 +18,65 @@ def row(listing_id, **changes):
     return result
 
 
+REPOST_DESCRIPTION = (
+    "Hinter dem Eingang liegt ein beheizbarer Windfang mit Garderobe. Die Küche hat einen separaten "
+    "Vorratsraum, eine Arbeitsplatte aus Granit und Zugang zur überdachten Terrasse. Im Obergeschoss "
+    "führen massive Eichenstufen zu zwei Schlafzimmern und zum Bad. Ein Teil des Kellers wurde im "
+    "Jahr 2018 als Werkstatt ausgebaut und hat einen eigenen Ausgang in den Garten."
+)
+
+
 class DedupTests(unittest.TestCase):
+    def test_same_portal_reposts_form_one_group_with_independent_prices(self):
+        ads = [
+            row(1, title="Einfamilienhaus", description=REPOST_DESCRIPTION, living_area_m2=120,
+                plot_area_m2=500, rooms=4, price=550000),
+            row(2, title="Einfamilienhaus mit Garten", description=REPOST_DESCRIPTION.upper(),
+                living_area_m2=121, plot_area_m2=501, rooms=5, price=560000),
+            row(3, title="Einfamilienhaus", description="**" + REPOST_DESCRIPTION.replace(" ", " \n") + "**",
+                living_area_m2=122, plot_area_m2=510, rooms=None, price=530000),
+        ]
+        result = dedup.deduplicate(ads[::-1], address_history={})
+        self.assertEqual(result["unique_count"], 1)
+        self.assertEqual(result["match_evidence"], [
+            {"left": 1, "right": 2, "reason": "same_portal_repost"},
+            {"left": 1, "right": 3, "reason": "same_portal_repost"},
+        ])
+        self.assertEqual(dedup.deduplicate(ads, address_history={}, allow_reposts=False)["unique_count"], 3)
+
+    def test_repost_group_rejects_transitive_area_matches_and_project_templates(self):
+        ads = [
+            row(i, title="Einfamilienhaus", description=REPOST_DESCRIPTION, living_area_m2=area,
+                plot_area_m2=plot, price=price)
+            for i, area, plot, price in ((1, 120, 500, 530000), (2, 122, 510, 550000), (3, 124, 520, 560000))
+        ]
+        for last in ({**ads[2], "plot_area_m2": 505}, {**ads[2], "living_area_m2": 121}):
+            with self.subTest(third=last):
+                result = dedup.deduplicate([*ads[:2], last], address_history={})
+                self.assertEqual(result["unique_count"], 3)
+        project = [{**ad, "living_area_m2": 120, "plot_area_m2": 500} for ad in ads]
+        project[2]["title"] = "Einfamilienhaus als Musterhaus"
+        result = dedup.deduplicate(project, address_history={})
+        self.assertEqual(result["unique_count"], 3)
+        planned = [{**ad, "title": "Einfamilienhaus im Neubau",
+                    "description": REPOST_DESCRIPTION + " Die Fertigstellung des Neubaus ist für 2027 geplant."}
+                   for ad in project]
+        self.assertEqual(dedup.deduplicate(planned, address_history={})["unique_count"], 3)
+
+    def test_repost_rule_checks_addresses_year_description_and_type(self):
+        left = row(1, title="Bungalow", description=REPOST_DESCRIPTION, street="Gartenweg", house_number="3")
+        for changes in (
+            {"street": "Wiesenweg", "house_number": "4"},
+            {"build_year": 1991},
+            {"plot_area_m2": None},
+            {"postal_code": "71112"},
+            {"description": REPOST_DESCRIPTION + " Neue Heizungsanlage"},
+            {"title": "Eigentumswohnung"},
+        ):
+            with self.subTest(changes=changes):
+                right = {**left, "listing_id": 2, "price": 510000, "house_number": None, **changes}
+                self.assertEqual(dedup.deduplicate([left, right], address_history={})["unique_count"], 2)
+
     def test_house_fallback_matches_different_prices_at_the_two_percent_boundary(self):
         left = row(1, property_type="detached_house", price="595000")
         right = row(2, property_type="detached_house", provider="immowelt", price="610000",
