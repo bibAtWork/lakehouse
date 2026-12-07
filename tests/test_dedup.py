@@ -19,6 +19,61 @@ def row(listing_id, **changes):
 
 
 class DedupTests(unittest.TestCase):
+    def test_house_fallback_matches_different_prices_at_the_two_percent_boundary(self):
+        left = row(1, property_type="detached_house", price="595000")
+        right = row(2, property_type="detached_house", provider="immowelt", price="610000",
+                    living_area_m2="122.4", plot_area_m2="510")
+        matched = dedup.deduplicate([right, left], address_history={})
+        self.assertEqual(matched["match_evidence"], [{"left": 1, "right": 2, "reason": "house_areas"}])
+        for field, outside in (("living_area_m2", "122.41"), ("plot_area_m2", "510.01")):
+            with self.subTest(field=field):
+                result = dedup.deduplicate([left, {**right, field: outside}], address_history={})
+                self.assertEqual(result["unique_count"], 2)
+
+    def test_house_fallback_rejects_multiple_candidates_and_conflicting_group_members(self):
+        common = {"property_type": "detached_house"}
+        first = row(1, **common, street="Gartenstr.", house_number="12")
+        second = row(2, **common, street="Gartenstr.", house_number="14", provider="immowelt")
+        third = row(3, **common, provider="kleinanzeigen")
+        result = dedup.deduplicate([first, third, second], address_history={})
+        self.assertEqual(result["unique_count"], 3)
+        # Two compatible edges cannot bridge a group outside the area tolerance.
+        pair = [{**first, "living_area_m2": "100"},
+                {**first, "listing_id": 2, "living_area_m2": "102", "provider": "immowelt"}]
+        third = {**third, "living_area_m2": "104.04"}
+        result = dedup.deduplicate([*pair, third], address_history={})
+        self.assertEqual(result["unique_count"], 2)
+        self.assertEqual(result["match_evidence"][0]["reason"], "full_address_area")
+
+    def test_same_address_requires_area_and_unit_only_for_apartments(self):
+        first = row(1, street="Gartenstr.", house_number="12", property_type="apartment")
+        second = {**first, "listing_id": 2, "price": "410000", "provider": "immowelt"}
+        for left, right, expected in (
+            (first, second, 2),
+            ({**first, "unit_number": "A"}, {**second, "unit_number": "B"}, 2),
+            ({**first, "unit_number": "A"}, {**second, "unit_number": "a"}, 1),
+            ({**first, "property_type": "detached_house"}, {**second, "property_type": "detached_house"}, 1),
+            ({**first, "property_type": "detached_house"},
+             {**second, "property_type": "detached_house", "living_area_m2": "123"}, 2),
+        ):
+            with self.subTest(first=left, second=right):
+                self.assertEqual(dedup.deduplicate([left, right], address_history={})["unique_count"], expected)
+
+    def test_reuses_only_consistent_old_address_for_the_same_listing_without_exporting_it(self):
+        older = row(1, street="Gartenstr.", house_number="12", property_type="detached_house")
+        current = row(1, price="470000", property_type="detached_house", plot_area_m2=None)
+        other = row(2, street="Gartenstraße", house_number="12", price="480000", property_type="detached_house")
+        history = dedup.record_full_addresses([older], {})
+        self.assertEqual(dedup.matching_address(current, history)[3], "12")
+        matched = dedup.deduplicate([current, other], address_history=history)
+        self.assertEqual(matched["match_evidence"][0]["reason"], "full_address_area")
+        self.assertIsNone(dedup.deduplicate([current], address_history=history)["listings"][0].get("house_number"))
+        self.assertIsNone(dedup.matching_address({**current, "listing_id": 3}, history)[3])
+        self.assertIsNone(dedup.matching_address({**current, "postal_code": "71112"}, history)[3])
+        self.assertIsNone(dedup.matching_address({**current, "street": "Wiesenweg"}, history)[3])
+        dedup.record_full_addresses([{**older, "house_number": "14"}], history)
+        self.assertIsNone(dedup.matching_address(current, history)[3])
+
     def test_bronze_ndjson_preserves_unicode_line_breaks_in_descriptions(self):
         rows = [row("first", description="Angebot\u0085zum\u2028Haus\u2029mit\nGarten"), row("second")]
         payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows).encode("utf-8")

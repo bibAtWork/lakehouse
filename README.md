@@ -6,7 +6,7 @@ The daily real-estate pipeline consumes records already produced by the real-est
 
 - **Bronze**: `screener_bronze` pages the screener's read-only BI export, including its stored descriptions and detail-success timestamps, and archives the source records unchanged in `bronze/screener/date=YYYY-MM-DD/listings.jsonl`.
 - **LLM enrichment**: `screener_llm_enrichment` deduplicates the current Bronze inventory and fills a validated Gemini 3.5 Flash-Lite result cache for descriptions that are not yet completed; search-only text may be an excerpt. It does not publish Silver or Gold. Failed and rate-limited calls remain eligible for the next LLM run.
-- **Silver**: `screener_silver` groups listings with exactly equal asking prices when either complete logical addresses match or at least three populated attributes match. Location comparison normalizes state prefixes, five-digit postal codes, street abbreviations and house-number suffixes. A pair with conflicting postal codes or complete street-and-number values is ineligible for a match. The source address text remains available in Silver and Bronze. Silver reads completed enrichment results from the cache. Every accepted LLM value has a verbatim source quote, passes local type/unit checks, and preserves portal-derived values. Silver stores canonical properties, source identities, match evidence and accepted LLM evidence in `silver/screener/date=YYYY-MM-DD/properties.json`.
+- **Silver**: `screener_silver` groups listings and records their match evidence. It normalizes state prefixes, postcodes, street spellings and house-number suffixes. Silver also reads validated enrichment results from the cache and preserves the portal-derived values. Canonical properties, source identities and evidence are stored in `silver/screener/date=YYYY-MM-DD/properties.json`.
 - **Gold**: `screener_gold` stores aggregate KPI objects in `gold/screener/date=YYYY-MM-DD/kpis.json` and `gold/screener/current.json`, and publishes daily aggregate samples to VictoriaMetrics for Grafana. The BI objects include deduplicated asking-price-per-m² means and medians by first-seen month and three-digit postcode, quarterly postcode cohorts, and the number of newly seen properties in the last 24 hours. A 365-day asking-house-price mean includes only properties with a known house type; its count is published alongside it. Historical cohorts cover properties retained by the current screener export; they are not a complete record of removed listings or completed sales. No property address or URL is used as a metric label.
 
 The regional BI baskets use PLZ3 as an approximation: Reutlingen `727`, Tübingen `720`, and Stuttgarter Speckgürtel `707`–`715`. They are not administrative district boundaries. Each basket publishes monthly and quarterly median asking price per m² and the underlying property count.
@@ -17,9 +17,19 @@ Silver keeps the original asking price and living area and adds `price_per_sqm_q
 
 Silver records a stable `property_id` on each inventory property and keeps each portal's own
 price-change timeline in `offers`. The next live run reuses IDs from the latest live Silver
-snapshot. A split leaves the previous ID with the original source listing. An established link
-can survive a price change when its source listings still agree on the complete normalized
-address and living area. New links follow the existing exact-price matcher.
+snapshot. A split leaves the previous ID with the original source listing.
+
+Houses at the same full address can match across prices when their living areas agree
+within 2%. For houses without a house number, Silver requires the same five-digit postcode,
+living area and plot area each within 2%, and one reciprocal cross-portal match.
+The tolerance includes the boundary and uses the smaller value as the reference for each area.
+Known conflicts anywhere in either group prevent a merge. Apartments need the full address,
+compatible living area and the same explicit unit number. Rows outside the house and apartment
+rules use the existing same-price matcher.
+
+Silver seeds its address registry from earlier retained Bronze snapshots. It uses a consistent
+older address from the same source listing for matching when the current postcode and town
+agree. Recovered addresses stay in the internal registry and leave the current listing text intact.
 
 Gold uses the last known positive price of the most recently seen priced offer for each
 property, preferring currently tracked sources over manual-import-only sources. The chosen
@@ -30,7 +40,7 @@ predates the price export labels its available prices as `bronze_snapshot` obser
 To recover missed runs, execute `python -m lakehouse.assets.screener_backfill FIRST LAST` in the Dagster daemon environment with the first and last UTC dates in `YYYY-MM-DD` form. Review the dry-run listing, then use `--apply` to write the dated objects and publish the historical samples at each Bronze archive timestamp. Reconstructed snapshots record their Bronze source and omit historical LLM outcomes. The live publication timestamp and current Gold object are reserved for the scheduled pipeline.
 
 Use `python -m lakehouse.assets.screener_backfill FIRST LAST --compare` for a read-only replay.
-It compares v3 and v4 on identical Bronze records without Gemini, carries v4 identities across
+It compares v4 and v5 on identical Bronze records without Gemini, carries identities across
 the selected days, and reports changes to KPI counts and regional price-per-square-metre
 medians. Compare the largest published group with its candidate groups and review the sampled
 accepted and different-price matches in the screener. The report includes only internal IDs
