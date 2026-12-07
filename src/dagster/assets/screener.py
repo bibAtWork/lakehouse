@@ -233,15 +233,16 @@ def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult
     })
 
 
-def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, address_history=None, algorithm_version=5):
+def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, address_history=None, algorithm_version=6):
     current_rows, history_rows = split_current_and_history(rows)
     previous_ids = previous_ids or {}
-    if algorithm_version == 5:
+    if algorithm_version >= 5:
         address_history = record_full_addresses(rows, dict(address_history or {}))
     else:
         address_history = None
-    historical = deduplicate(history_rows, previous_ids.get("combined"), address_history=address_history)
-    dataset = deduplicate(current_rows, previous_ids.get("inventory"), address_history=address_history)
+    options = {"address_history": address_history, "allow_reposts": algorithm_version >= 6}
+    historical = deduplicate(history_rows, previous_ids.get("combined"), **options)
+    dataset = deduplicate(current_rows, previous_ids.get("inventory"), **options)
     identities = {"inventory": assign_property_ids(dataset, previous_ids.get("inventory", {})),
                   "combined": assign_property_ids(historical, previous_ids.get("combined", {}))}
     offers = price_offers(historical, history_rows, snapshot_at)

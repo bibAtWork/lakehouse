@@ -19,13 +19,22 @@ Silver records a stable `property_id` on each inventory property and keeps each 
 price-change timeline in `offers`. The next live run reuses IDs from the latest live Silver
 snapshot. A split leaves the previous ID with the original source listing.
 
-Houses at the same full address can match across prices when their living areas agree
-within 2%. For houses without a house number, Silver requires the same five-digit postcode,
-living area and plot area each within 2%, and one reciprocal cross-portal match.
-The tolerance includes the boundary and uses the smaller value as the reference for each area.
-Known conflicts anywhere in either group prevent a merge. Apartments need the full address,
-compatible living area and the same explicit unit number. Rows outside the house and apartment
-rules use the existing same-price matcher.
+### Silver deduplication rules
+
+| Match | Evidence required |
+|---|---|
+| House at a full address | Same normalized postcode, town, street and house number. Living area must agree within 2%. Plot area may be missing, and known plot areas must agree within 2%. |
+| House across portals with a missing number | Same five-digit postcode, living area and plot area within 2%, and one reciprocal candidate across portals. |
+| Reposted house on the same portal | Same five-digit postcode and construction year, plus an identical normalized description with at least 45 distinct words. All reposts must agree pairwise within 2% on living area and plot area. Explicit project or model-house wording blocks the group. Room count is unused by this rule. |
+| Apartment | Same full address and explicit unit number, living area within 2%, and consistent floor when known. |
+| Other or unclassified listing | Same asking price and either a logical address match or three matching fields among title, living area, plot area, town/postcode, and construction year. A prior property link can also carry across prices when full addresses and living areas agree within 2%. |
+
+The tolerance includes the boundary and uses the smaller value as the reference. All members
+of a proposed group are checked for conflicting known address or property details. A repost
+bucket can link more than two ads, but the whole bucket stays separate under the repost rule
+if any pair exceeds the tolerance. For example, 120, 121 and 122 m² can match. A group of
+120, 122 and 124 m² fails the check between the smallest and largest. The house and apartment
+rules accept different asking prices and retain each source offer independently.
 
 Silver seeds its address registry from earlier retained Bronze snapshots. It uses a consistent
 older address from the same source listing for matching when the current postcode and town
@@ -40,7 +49,7 @@ predates the price export labels its available prices as `bronze_snapshot` obser
 To recover missed runs, execute `python -m lakehouse.assets.screener_backfill FIRST LAST` in the Dagster daemon environment with the first and last UTC dates in `YYYY-MM-DD` form. Review the dry-run listing, then use `--apply` to write the dated objects and publish the historical samples at each Bronze archive timestamp. Reconstructed snapshots record their Bronze source and omit historical LLM outcomes. The live publication timestamp and current Gold object are reserved for the scheduled pipeline.
 
 Use `python -m lakehouse.assets.screener_backfill FIRST LAST --compare` for a read-only replay.
-It compares v4 and v5 on identical Bronze records without Gemini, carries identities across
+It compares v5 and v6 on identical Bronze records without Gemini, carries identities across
 the selected days, and reports changes to KPI counts and regional price-per-square-metre
 medians. Compare the largest published group with its candidate groups and review the sampled
 accepted and different-price matches in the screener. The report includes only internal IDs

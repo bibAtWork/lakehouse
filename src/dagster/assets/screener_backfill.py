@@ -73,7 +73,8 @@ def compare_day(s3, bucket, day, baseline_state, candidate_state, review_limit):
     published = json.load(archived["Body"]) if archived else None
     observed_at = (datetime.fromisoformat(published["snapshot_at"]) if published
                    else bronze["LastModified"].astimezone(timezone.utc))
-    baseline = build_silver(rows, observed_at, previous_ids=baseline_state.get("offer_identities"), algorithm_version=4)
+    baseline = build_silver(rows, observed_at, previous_ids=baseline_state.get("offer_identities"),
+                            address_history=baseline_state.get("address_history"), algorithm_version=5)
     candidate = build_silver(rows, observed_at, previous_ids=candidate_state.get("offer_identities"),
                              address_history=candidate_state.get("address_history"))
     cleaned = map(clean_record, rows)
@@ -89,7 +90,7 @@ def compare_day(s3, bucket, day, baseline_state, candidate_state, review_limit):
         "candidate_match_reasons": dict(Counter(item["reason"] for item in candidate["match_evidence"])),
         **compare_gold(build_gold(baseline), build_gold(candidate)),
         "review": offer_review(rows, baseline, candidate, published, review_limit),
-    }, {"offer_identities": baseline["offer_identities"]}, {
+    }, {"offer_identities": baseline["offer_identities"], "address_history": baseline["address_history"]}, {
         "offer_identities": candidate["offer_identities"], "address_history": candidate["address_history"],
     }
 
@@ -100,7 +101,7 @@ def main():
     parser.add_argument("last", type=date.fromisoformat)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--apply", action="store_true", help="write dated objects and historical metrics")
-    mode.add_argument("--compare", action="store_true", help="compare v4 with v5 in memory, without publishing")
+    mode.add_argument("--compare", action="store_true", help="compare v5 with v6 in memory, without publishing")
     parser.add_argument("--review-limit", type=int, default=5, help="maximum groups, pairs, and listing IDs per review sample")
     args = parser.parse_args()
     today = datetime.now(timezone.utc).date()
@@ -116,9 +117,9 @@ def main():
     bucket = os.environ["S3_BUCKET"]
     if args.compare:
         baseline = latest_silver_state(s3, bucket, (args.first - timedelta(days=1)).isoformat())
+        if "address_history" not in baseline:
+            baseline["address_history"] = archived_address_history(s3, bucket, args.first.isoformat())
         candidate = {**baseline}
-        if "address_history" not in candidate:
-            candidate["address_history"] = archived_address_history(s3, bucket, args.first.isoformat())
     for offset in range((args.last - args.first).days + 1):
         day = args.first + timedelta(days=offset)
         if args.compare:
