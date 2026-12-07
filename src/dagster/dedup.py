@@ -1,5 +1,6 @@
 """Deterministic cross-portal property matching over screener source records."""
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -23,6 +24,7 @@ REGION_POSTAL_PREFIXES = {
     "Stuttgarter Speckgürtel": {str(prefix) for prefix in range(707, 716)},
 }
 HOUSE_TYPES = {"detached_house", "semi_detached_house", "multi_family_house", "terraced_house", "house_unspecified"}
+AREA_FACTOR = Decimal("1.02")
 
 
 def decode_bronze_listings(payload):
@@ -219,16 +221,170 @@ def _tokens(row):
     return tokens
 
 
+def address_parts(row):
+    return (_postcode(row.get("postal_code")), _city(row.get("city")),
+            _street(row.get("street")), _house_number(row.get("house_number")))
+
+
 def offer_address(row):
     """The full address and living area needed to carry an established offer link."""
-    location = (_postcode(row.get("postal_code")), _city(row.get("city")),
-                _street(row.get("street")), _house_number(row.get("house_number")))
+    location = address_parts(row)
     area = _number(row.get("living_area_m2"))
     return (*location, area) if all(location) and area and area > 0 else None
 
 
-def deduplicate(rows, previous_ids=None):
-    rows = [clean_record(row) for row in rows]
+def record_full_addresses(rows, history):
+    """Keep one consistent observed address for each portal listing."""
+    for raw in rows:
+        address = address_parts(clean_record(raw))
+        if not all(address):
+            continue
+        key = str(raw["listing_id"])
+        if key not in history:
+            history[key] = list(address)
+        elif history[key] != list(address):
+            history[key] = None
+    return history
+
+
+def matching_address(row, history):
+    current = address_parts(row)
+    if all(current) or not all(current[:2]):
+        return current
+    previous = history.get(str(row["listing_id"]))
+    if previous and all(known is None or known == prior for known, prior in zip(current, previous)):
+        return tuple(previous)
+    return current
+
+
+def matching_type(row):
+    kind = row.get("property_type")
+    if kind:
+        return kind
+    title = row.get("title") or ""
+    apartment = re.search(r"\b(?:eigentumswohnung|etagenwohnung|dachgeschosswohnung|erdgeschosswohnung|"
+                          r"einliegerwohnung|wohnung|apartment|penthouse|maisonette)\b", title, re.I)
+    if apartment:
+        house = re.search(r"\b(?:haus|einfamilienhaus|zweifamilienhaus|mehrfamilienhaus|"
+                          r"reihen(?:mittel|end)?haus|doppelhaushälfte|bungalow|villa)\b", title, re.I)
+        if not house or apartment.start() < house.start():
+            return "apartment"
+        return classify_title_property_type(row).get("property_type") or "house_unspecified"
+    return classify_title_property_type(row).get("property_type")
+
+
+def close_area(left, right):
+    return (left is not None and right is not None and 0 < min(left, right)
+            and max(left, right) <= min(left, right) * AREA_FACTOR)
+
+
+def has_conflict(left, right):
+    return any(a is not None and b is not None and a != b for a, b in zip(left, right))
+
+
+def verified_groups(rows, previous_ids, address_history):
+    """Resolve strong address matches first, then mutually unique house matches."""
+    addresses = [matching_address(row, address_history) for row in rows]
+    kinds = [matching_type(row) for row in rows]
+    living = [_number(row.get("living_area_m2")) for row in rows]
+    plots = [_number(row.get("plot_area_m2")) for row in rows]
+    facts = [(_number(row.get("rooms")), _number(row.get("build_year"))) for row in rows]
+    units = [(_text(row.get("unit_number")), _text(row.get("floor"))) for row in rows]
+    parents = list(range(len(rows)))
+    groups = {i: [i] for i in parents}
+    evidence = []
+    house_groups = {i for i, kind in enumerate(kinds) if kind in HOUSE_TYPES}
+
+    def root(index):
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def conflict(i, j):
+        if has_conflict(addresses[i], addresses[j]):
+            return True
+        if kinds[i] == "apartment" or kinds[j] == "apartment":
+            return (kinds[i] != kinds[j] or not units[i][0] or not units[j][0]
+                    or has_conflict(units[i], units[j]) or not close_area(living[i], living[j]))
+        if kinds[i] not in HOUSE_TYPES and kinds[j] not in HOUSE_TYPES:
+            return False
+        types = {kinds[i], kinds[j]} - {None, "house_unspecified"}
+        return (len(types) > 1 or has_conflict(facts[i], facts[j])
+                or any(a is not None and b is not None and not close_area(a, b)
+                       for a, b in ((living[i], living[j]), (plots[i], plots[j]))))
+
+    def compatible(i, j):
+        return all(not conflict(a, b) for a in groups[root(i)] for b in groups[root(j)])
+
+    def join(i, j, reason):
+        left, right = sorted((root(i), root(j)))
+        if left == right or not compatible(i, j):
+            return
+        parents[right] = left
+        groups[left].extend(groups.pop(right))
+        if right in house_groups:
+            house_groups.add(left)
+            house_groups.remove(right)
+        evidence.append({"left": rows[i]["listing_id"], "right": rows[j]["listing_id"], "reason": reason})
+
+    by_address = defaultdict(list)
+    legacy = defaultdict(list)
+    by_postcode = defaultdict(list)
+    for i, row in enumerate(rows):
+        address, kind, area = addresses[i], kinds[i], living[i]
+        if area and area > 0 and all(address):
+            by_address[address].append(i)
+        if kind in HOUSE_TYPES and area and area > 0 and plots[i] and plots[i] > 0 and address[0]:
+            by_postcode[address[0]].append(i)
+        elif kind not in HOUSE_TYPES and kind != "apartment":
+            # Use recovered address components for legacy comparisons without exporting them.
+            legacy_row = {**row, **dict(zip(("postal_code", "city", "street", "house_number"), address))}
+            for token in _tokens(legacy_row):
+                legacy[token].append((i, legacy_row))
+
+    for indexes in by_address.values():
+        for i, j in combinations(indexes, 2):
+            if not close_area(living[i], living[j]):
+                continue
+            if kinds[i] == kinds[j] == "apartment":
+                join(i, j, "apartment_unit")
+            elif kinds[i] in HOUSE_TYPES or kinds[j] in HOUSE_TYPES:
+                join(i, j, "full_address_area")
+            elif (p := previous_ids.get(str(rows[i]["listing_id"]))) and p == previous_ids.get(str(rows[j]["listing_id"])):
+                join(i, j, "established_offer")
+
+    for entries in legacy.values():
+        for (i, left), (j, right) in combinations(entries, 2):
+            a, b = root(i), root(j)
+            if a != b and a not in house_groups and b not in house_groups and (reason := match_reason(left, right)):
+                join(i, j, reason)
+
+    candidates = defaultdict(set)
+    pairs = {}
+    for indexes in by_postcode.values():
+        indexes.sort(key=lambda i: (living[i], i))
+        areas = [living[i] for i in indexes]
+        for position, i in enumerate(indexes):
+            stop = bisect_right(areas, living[i] * AREA_FACTOR, lo=position + 1)
+            for j in indexes[position + 1:stop]:
+                a, b = root(i), root(j)
+                if (a == b or (addresses[i][3] and addresses[j][3])
+                        or rows[i].get("provider") == rows[j].get("provider")
+                        or not close_area(plots[i], plots[j]) or not compatible(i, j)):
+                    continue
+                candidates[a].add(b)
+                candidates[b].add(a)
+                pairs.setdefault(tuple(sorted((a, b))), []).append((i, j))
+
+    for (a, b), links in pairs.items():
+        if candidates[a] == {b} and candidates[b] == {a} and len(links) == 1:
+            join(*links[0], "house_areas")
+
+    return {key: [rows[i] for i in indexes] for key, indexes in groups.items()}, evidence
+
+
+def legacy_groups(rows, previous_ids):
     parents = list(range(len(rows)))
 
     def root(index):
@@ -269,6 +425,17 @@ def deduplicate(rows, previous_ids=None):
                 target.extend(groups.pop(group))
             else:
                 confirmed[signature] = group
+    return groups, evidence
+
+
+def deduplicate(rows, previous_ids=None, *, address_history=None):
+    rows = [clean_record(row) for row in rows]
+    if address_history is None:
+        groups, evidence = legacy_groups(rows, previous_ids)
+    else:
+        # Candidate order stays stable when the input is paginated or replayed.
+        rows.sort(key=lambda row: int(row["listing_id"]))
+        groups, evidence = verified_groups(rows, previous_ids or {}, address_history)
     properties = []
     for members in groups.values():
         def priority(row):

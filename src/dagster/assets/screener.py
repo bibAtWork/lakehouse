@@ -10,7 +10,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
-from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, removed_cohorts, split_current_and_history, summary
+from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, record_full_addresses, removed_cohorts, split_current_and_history, summary
 from lakehouse.enrichment import PropertyEnricher
 from lakehouse.offers import assign_property_ids, price_offers
 
@@ -207,7 +207,10 @@ def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult
                            Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
     rows = decode_bronze_listings(bronze)
     current_rows, _ = split_current_and_history(rows)
-    dataset = deduplicate(current_rows)
+    previous = latest_silver_state(s3, os.environ["S3_BUCKET"], day)
+    history = record_full_addresses(rows, previous.get("address_history", {}))
+    dataset = deduplicate(current_rows, previous.get("offer_identities", {}).get("inventory"),
+                          address_history=history)
     enricher = PropertyEnricher(
         s3, os.environ["S3_BUCKET"],
         max_new_calls=int(os.environ.get("SCREENER_LLM_MAX_NEW_CALLS", "250")),
@@ -230,20 +233,20 @@ def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult
     })
 
 
-def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, track_offers=True):
+def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, address_history=None, algorithm_version=5):
     current_rows, history_rows = split_current_and_history(rows)
     previous_ids = previous_ids or {}
-    prior_current = previous_ids.get("inventory", {}) if track_offers else {}
-    prior_history = previous_ids.get("combined", {}) if track_offers else {}
-    historical = deduplicate(history_rows, prior_history)
-    dataset = deduplicate(current_rows, prior_current)
-    identities, offers = {}, {}
-    if track_offers:
-        identities = {"inventory": assign_property_ids(dataset, prior_current),
-                      "combined": assign_property_ids(historical, prior_history)}
-        offers = price_offers(historical, history_rows, snapshot_at)
-        for listing_id, offer in price_offers(dataset, current_rows, snapshot_at).items():
-            offers[listing_id] = {**offer, "combined_property_id": offers[listing_id]["property_id"]}
+    if algorithm_version == 5:
+        address_history = record_full_addresses(rows, dict(address_history or {}))
+    else:
+        address_history = None
+    historical = deduplicate(history_rows, previous_ids.get("combined"), address_history=address_history)
+    dataset = deduplicate(current_rows, previous_ids.get("inventory"), address_history=address_history)
+    identities = {"inventory": assign_property_ids(dataset, previous_ids.get("inventory", {})),
+                  "combined": assign_property_ids(historical, previous_ids.get("combined", {}))}
+    offers = price_offers(historical, history_rows, snapshot_at)
+    for listing_id, offer in price_offers(dataset, current_rows, snapshot_at).items():
+        offers[listing_id] = {**offer, "combined_property_id": offers[listing_id]["property_id"]}
     enrich = enricher.enrich if enricher else lambda row: row
     dataset["listings"] = [annotate_price_per_sqm(enrich(row))
                            for row in dataset["listings"]]
@@ -251,15 +254,16 @@ def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, track_o
                     for row in dataset["listings"])
     accepted = sum(bool((row.get("llm_evidence") or {}).get("quotes"))
                    for row in dataset["listings"])
-    dataset = {"algorithm_version": 4 if track_offers else 3, "snapshot_at": snapshot_at.isoformat(),
+    dataset = {"algorithm_version": algorithm_version, "snapshot_at": snapshot_at.isoformat(),
                "source_count": dataset["source_count"],
                "unique_count": dataset["unique_count"],
                "duplicate_count": dataset["duplicate_count"],
                "listings": dataset["listings"],
                "match_evidence": dataset["match_evidence"]}
-    if track_offers:
-        dataset.update(offer_identities=identities, offers=list(offers.values()),
-                       price_policy="latest_seen_priced_offer_with_manual_import_fallback")
+    dataset.update(offer_identities=identities, offers=list(offers.values()),
+                   price_policy="latest_seen_priced_offer_with_manual_import_fallback")
+    if address_history is not None:
+        dataset["address_history"] = address_history
     if enricher:
         dataset.update(llm_quota_skipped_properties=enricher.quota_skipped,
                        llm_budget_skipped_properties=enricher.budget_skipped,
@@ -284,7 +288,7 @@ def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, track_o
     return dataset
 
 
-def latest_offer_identities(s3, bucket, day):
+def latest_silver_state(s3, bucket, day):
     """Use the latest live Silver state, including a prior successful run today."""
     prefix = "silver/screener/date="
     keys = (item["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
@@ -294,8 +298,21 @@ def latest_offer_identities(s3, bucket, day):
             continue
         data = json.load(s3.get_object(Bucket=bucket, Key=key)["Body"])
         if not data.get("reconstructed_from"):
-            return data.get("offer_identities", {})
+            return data
     return {}
+
+
+def archived_address_history(s3, bucket, before_day):
+    """Seed the address registry from earlier Bronze on its first live run."""
+    history = {}
+    prefix = "bronze/screener/date="
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        for item in page.get("Contents", []):
+            key = item["Key"]
+            if key.endswith("/listings.jsonl") and key[len(prefix):len(prefix) + 10] < before_day:
+                body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+                record_full_addresses(decode_bronze_listings(body), history)
+    return history
 
 
 @asset(group_name="real_estate", deps=[screener_bronze])
@@ -306,9 +323,12 @@ def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
     bronze = s3.get_object(Bucket=os.environ["S3_BUCKET"],
                            Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
     enricher = PropertyEnricher(s3, os.environ["S3_BUCKET"], cache_only=True)
-    previous = latest_offer_identities(s3, os.environ["S3_BUCKET"], day)
+    previous = latest_silver_state(s3, os.environ["S3_BUCKET"], day)
+    history = previous.get("address_history")
+    if history is None:
+        history = archived_address_history(s3, os.environ["S3_BUCKET"], day)
     dataset = build_silver(decode_bronze_listings(bronze), datetime.now(timezone.utc), enricher,
-                           previous_ids=previous)
+                           previous_ids=previous.get("offer_identities"), address_history=history)
     key = f"silver/screener/date={day}/properties.json"
     body = json.dumps(dataset, ensure_ascii=False).encode("utf-8")
     s3.put_object(Bucket=os.environ["S3_BUCKET"], Key=key, Body=body,
