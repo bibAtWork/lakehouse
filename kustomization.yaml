@@ -12,6 +12,7 @@ configMapGenerator:
       - screener.py=src/dagster/assets/screener.py
       - screener_backfill.py=src/dagster/assets/screener_backfill.py
       - dedup.py=src/dagster/dedup.py
+      - offers.py=src/dagster/offers.py
       - enrichment.py=src/dagster/enrichment.py
   - name: lakehouse-dagster-config
     files:
