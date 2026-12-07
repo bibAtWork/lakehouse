@@ -219,7 +219,15 @@ def _tokens(row):
     return tokens
 
 
-def deduplicate(rows):
+def offer_address(row):
+    """The full address and living area needed to carry an established offer link."""
+    location = (_postcode(row.get("postal_code")), _city(row.get("city")),
+                _street(row.get("street")), _house_number(row.get("house_number")))
+    area = _number(row.get("living_area_m2"))
+    return (*location, area) if all(location) and area and area > 0 else None
+
+
+def deduplicate(rows, previous_ids=None):
     rows = [clean_record(row) for row in rows]
     parents = list(range(len(rows)))
 
@@ -245,6 +253,22 @@ def deduplicate(rows):
     groups = defaultdict(list)
     for index, row in enumerate(rows):
         groups[root(index)].append(row)
+    if previous_ids:
+        confirmed = {}
+        for group, members in list(groups.items()):
+            signatures = {(previous_ids.get(str(row["listing_id"])), offer_address(row)) for row in members}
+            if len(signatures) != 1:
+                continue
+            signature = next(iter(signatures))
+            if None in signature:
+                continue
+            if signature in confirmed:
+                target = groups[confirmed[signature]]
+                evidence.append({"left": target[0]["listing_id"], "right": members[0]["listing_id"],
+                                 "reason": "established_offer"})
+                target.extend(groups.pop(group))
+            else:
+                confirmed[signature] = group
     properties = []
     for members in groups.values():
         def priority(row):
