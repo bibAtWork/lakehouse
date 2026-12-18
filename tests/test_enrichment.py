@@ -27,9 +27,13 @@ class MemoryS3:
     def __init__(self):
         self.objects = {}
 
-    def get_object(self, Bucket, Key):
+    def get_object(self, Bucket, Key, Range=None):
         from io import BytesIO
-        return {"Body": BytesIO(self.objects[(Bucket, Key)])}
+        data = self.objects[(Bucket, Key)]
+        if Range:
+            start, end = map(int, Range[6:].split("-"))
+            data = data[start:end+1]
+        return {"Body": BytesIO(data)}
 
     def put_object(self, Bucket, Key, Body, ContentType):
         self.objects[(Bucket, Key)] = Body
@@ -245,6 +249,76 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(result["llm_enrichment"]["accepted_fields"], 0)
         self.assertEqual(enricher.enrich(row), result)
         self.assertEqual(len(calls), 1)
+
+
+class PendingBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.store = MemoryS3()
+        self.calls = []
+
+    def worker(self, call=None):
+        def model(text, *_):
+            self.calls.append(text)
+            return {"facts": []}
+        return enrichment.PropertyEnricher(self.store, "bucket", api_key="test", model_call=call or model)
+
+    def publish(self, descriptions):
+        return enrichment.publish_pending(self.worker(), ({"description": t} for t in descriptions))
+
+    def test_only_unique_nonempty_unfinished_descriptions_are_queued(self):
+        self.publish(["", None, "  ", "Küche", "Küche", "Haus"])
+        self.worker().enrich({"description": "Haus"})
+        enrichment.process_batch(self.worker())
+        self.assertEqual(self.calls, ["Haus", "Küche"])
+        self.assertEqual(enrichment.process_batch(self.worker()), 0)
+        self.publish(["Küche neu"])
+        enrichment.process_batch(self.worker())
+        self.assertEqual(self.calls[-1], "Küche neu")
+
+    def test_cursor_survives_restarts_and_bounds_each_run(self):
+        self.publish([f"Straße {i}" for i in range(201)])
+        for expected in [100, 200, 201, 201]:
+            enrichment.process_batch(self.worker())
+            self.assertEqual(len(self.calls), expected)
+        self.assertEqual(len(set(self.calls)), 201)
+
+    def test_quota_and_failure_leave_only_unfinished_work(self):
+        def model(text, *_):
+            if text == "failed":
+                raise RuntimeError()
+            if text == "quota":
+                raise enrichment.GeminiQuotaExceeded()
+            return {"facts": []}
+        self.publish(["ok", "failed", "quota", "later"])
+        w = self.worker(model)
+        enrichment.process_batch(w)
+        self.assertEqual((w.successful_calls, w.failed_calls, w.new_calls), (1, 1, 3))
+        enrichment.process_batch(self.worker())
+        self.assertEqual(self.calls, ["failed", "quota", "later"])
+
+    def test_completed_rows_and_empty_queue(self):
+        w = self.worker()
+        row = w.enrich({"description": "Haus"})
+        self.assertEqual(enrichment.publish_pending(w, [row]), 0)
+        self.assertEqual(enrichment.process_batch(w), 0)
+        self.assertEqual(self.calls, ["Haus"])
+
+    def test_bad_description_does_not_block_next_batch(self):
+        self.publish([str(i) for i in range(101)])
+        def fail(*_):
+            raise RuntimeError()
+        self.assertEqual(enrichment.process_batch(self.worker(fail)), 2)
+        self.assertEqual(enrichment.process_batch(self.worker()), 1)
+        self.assertEqual(self.calls, ["100"])
+        self.assertEqual(enrichment.process_batch(self.worker()), 0)
+
+    def test_interrupted_publication_preserves_previous_queue(self):
+        self.publish(["previous"])
+        with patch.object(enrichment, "_save_queue", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.publish(["incomplete"])
+        enrichment.process_batch(self.worker())
+        self.assertEqual(self.calls, ["previous"])
 
 
 if __name__ == "__main__":

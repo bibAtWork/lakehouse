@@ -194,7 +194,7 @@ def _gemini_facts(description, api_key, model):
 
 
 class PropertyEnricher:
-    def __init__(self, s3, bucket, api_key=None, model=None, max_new_calls=250,
+    def __init__(self, s3, bucket, api_key=None, model=None, max_new_calls=100,
                  max_elapsed_seconds=300, model_call=None, cache_only=False):
         self.s3 = s3
         self.bucket = bucket
@@ -224,10 +224,7 @@ class PropertyEnricher:
             return row
         self.eligible_rows += 1
         digest = hashlib.sha256(description.encode("utf-8")).hexdigest()
-        marker = row.get("llm_enrichment")
-        if (isinstance(marker, dict) and marker.get("status") == "completed" and
-                marker.get("model") == self.model and marker.get("schema_version") == SCHEMA_VERSION and
-                marker.get("description_sha256") == digest):
+        if completed(row, self.model, digest):
             return row
         key = (f"silver/screener/enrichment-cache/v{SCHEMA_VERSION}/"
                f"{self.model}/{digest}.json")
@@ -286,3 +283,82 @@ class PropertyEnricher:
                                     "description_sha256": digest,
                                     "accepted_fields": len(accepted)}
         return result
+
+BATCH_SIZE = 100
+QUEUE = "silver/screener/enrichment-pending"
+
+
+def completed(row, model, digest):
+    marker = row.get("llm_enrichment")
+    return (isinstance(marker, dict) and marker.get("status") == "completed" and
+            marker.get("model") == model and marker.get("schema_version") == SCHEMA_VERSION and
+            marker.get("description_sha256") == digest)
+
+
+def _save_queue(worker, manifest):
+    worker.s3.put_object(Bucket=worker.bucket, Key=QUEUE + ".json",
+                         Body=json.dumps(manifest).encode(), ContentType="application/json")
+
+
+def publish_pending(worker, rows):
+    """Silver publishes one compact file and byte ranges for the serial worker."""
+    seen, ranges, body = set(), [], bytearray()
+    for row in rows:
+        text = row.get("description")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if digest in seen or completed(row, worker.model, digest):
+            continue
+        if len(seen) % BATCH_SIZE == 0:
+            ranges.append([len(body), None])
+        seen.add(digest)
+        body.extend(json.dumps(text, ensure_ascii=False).encode() + b"\n")
+        ranges[-1][1] = len(body) - 1
+    # Do not let a crash between writes apply stale offsets to new descriptions.
+    # Alternate two slots, publishing the manifest last. Dagster serializes runs.
+    try:
+        current = _queue(worker)
+    except Exception as error:
+        if not isinstance(error, KeyError) and getattr(error, "response", {}).get(
+                "Error", {}).get("Code") not in {"NoSuchKey", "404"}:
+            raise
+        current = {"slot": 1}
+    slot = 1 - current["slot"]
+    worker.s3.put_object(Bucket=worker.bucket, Key=f"{QUEUE}-{slot}.jsonl",
+                         Body=bytes(body), ContentType="application/x-ndjson")
+    _save_queue(worker, {"slot": slot, "ranges": ranges, "model": worker.model,
+                         "schema": SCHEMA_VERSION})
+    return len(seen)
+
+
+def _queue(worker):
+    return json.loads(worker.s3.get_object(Bucket=worker.bucket, Key=QUEUE + ".json")["Body"].read())
+
+
+def process_batch(worker):
+    """Read one bounded S3 range. Successful cache writes survive interrupted runs."""
+    manifest = _queue(worker)
+    if manifest["model"] != worker.model or manifest["schema"] != SCHEMA_VERSION:
+        raise ValueError("Rebuild Silver before using a new enrichment model or schema")
+    ranges = manifest["ranges"]
+    if not ranges:
+        return 0
+    start, end = ranges.pop(0)
+    data = worker.s3.get_object(Bucket=worker.bucket, Key=f"{QUEUE}-{manifest['slot']}.jsonl",
+                                Range=f"bytes={start}-{end}")["Body"].read()
+    lines = data.rstrip(b"\n").split(b"\n")
+    if len(data) != end - start + 1 or len(lines) > BATCH_SIZE:
+        raise ValueError("Invalid pending description range")
+    for line in lines:
+        worker.enrich({"description": json.loads(line)})
+        if worker.quota_exhausted or worker.time_skipped or worker.budget_skipped:
+            # Retry this range first. The cache skips completed descriptions.
+            ranges.insert(0, [start, end])
+            break
+    else:
+        if worker.failed_calls:
+            # A bad description must not block other batches.
+            ranges.append([start, end])
+    _save_queue(worker, manifest)
+    return len(ranges)

@@ -11,7 +11,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
 from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, record_full_addresses, removed_cohorts, split_current_and_history, summary
-from lakehouse.enrichment import PropertyEnricher
+from lakehouse.enrichment import PropertyEnricher, process_batch, publish_pending
 from lakehouse.offers import assign_property_ids, price_offers
 
 
@@ -198,30 +198,21 @@ def screener_bronze(context: AssetExecutionContext) -> MaterializeResult:
     return MaterializeResult(metadata={"rows": len(rows), "object": MetadataValue.text(key)})
 
 
-@asset(group_name="real_estate", deps=[screener_bronze])
+@asset(group_name="real_estate", deps=["screener_silver"])
 def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult:
-    """Fill the evidence cache independently of the daily Silver/Gold build."""
-    day = datetime.now(timezone.utc).date().isoformat()
+    """Process at most one batch from the most recent Silver publication."""
     s3 = _s3()
-    bronze = s3.get_object(Bucket=os.environ["S3_BUCKET"],
-                           Key=f"bronze/screener/date={day}/listings.jsonl")["Body"].read()
-    rows = decode_bronze_listings(bronze)
-    current_rows, _ = split_current_and_history(rows)
-    previous = latest_silver_state(s3, os.environ["S3_BUCKET"], day)
-    history = record_full_addresses(rows, previous.get("address_history", {}))
-    dataset = deduplicate(current_rows, previous.get("offer_identities", {}).get("inventory"),
-                          address_history=history)
     enricher = PropertyEnricher(
         s3, os.environ["S3_BUCKET"],
-        max_new_calls=int(os.environ.get("SCREENER_LLM_MAX_NEW_CALLS", "250")),
+        max_new_calls=int(os.environ.get("SCREENER_LLM_MAX_NEW_CALLS", "100")),
         max_elapsed_seconds=int(os.environ.get("SCREENER_LLM_MAX_SECONDS", "300")),
     )
-    for row in dataset["listings"]:
-        enricher.enrich(row)
+    remaining = process_batch(enricher)
     context.log.info("LLM cache: %s successes, %s cache hits, %s failures, %s quota skips",
                      enricher.successful_calls, enricher.cache_hits,
                      enricher.failed_calls, enricher.quota_skipped)
     return MaterializeResult(metadata={
+        "pending_batches": remaining,
         "eligible_properties": enricher.eligible_rows,
         "new_calls": enricher.new_calls,
         "successful_calls": enricher.successful_calls,
@@ -334,10 +325,12 @@ def screener_silver(context: AssetExecutionContext) -> MaterializeResult:
     body = json.dumps(dataset, ensure_ascii=False).encode("utf-8")
     s3.put_object(Bucket=os.environ["S3_BUCKET"], Key=key, Body=body,
                   ContentType="application/json")
+    pending = publish_pending(enricher, dataset["listings"])
     context.log.info("Curated %s unique properties", dataset["unique_count"])
     if enricher.cache_pending:
         context.log.info("%s properties await a completed LLM cache result", enricher.cache_pending)
     return MaterializeResult(metadata={
+        "pending_descriptions": pending,
         "unique_properties": dataset["unique_count"],
         "duplicates": dataset["duplicate_count"],
         "source_offers": len(dataset["offers"]),
