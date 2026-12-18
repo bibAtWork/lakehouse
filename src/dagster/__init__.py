@@ -21,7 +21,7 @@ defs = Definitions(
         ),
         ScheduleDefinition(
             job=define_asset_job("screener_llm_refresh", selection=["screener_llm_enrichment"]),
-            cron_schedule="15 3,6,9,12,15,18,21 * * *", execution_timezone="UTC",
+            cron_schedule="15 4,6,9,12,15,18,21 * * *", execution_timezone="UTC",
             default_status=DefaultScheduleStatus.RUNNING,
         ),
         ScheduleDefinition(
