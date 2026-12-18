@@ -23,7 +23,14 @@ run_coordinator:
   module: dagster.core.run_coordinator
   class: QueuedRunCoordinator
   config:
-    max_concurrent_runs: 2
+    # Local workers share the daemon container's memory budget.
+    max_concurrent_runs: 1
+
+# Release slots after a lost local worker, even after daemon restarts.
+run_monitoring:
+  enabled: true
+  max_runtime_seconds: 1800
+  poll_interval_seconds: 60
 
 telemetry:
   enabled: false
