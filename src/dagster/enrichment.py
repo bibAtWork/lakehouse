@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 
 
 SCHEMA_VERSION = 2
-MAX_BACKOFF_SECONDS = 60
+MAX_BACKOFF_SECONDS = 300
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 PROPERTY_TYPES = {
@@ -203,7 +203,7 @@ def quota_details(error):
         reason = "daily"
     elif "perminute" in name:
         reason = "tokens_per_minute" if "token" in name else "requests_per_minute"
-    return reason, max(delays, default=MAX_BACKOFF_SECONDS)
+    return reason, max(delays, default=60)
 
 
 class GeminiPacer:
@@ -326,7 +326,7 @@ class PropertyEnricher:
             if self.quota_exhausted:
                 self.quota_skipped += 1
                 return row
-            if self.new_calls >= self.max_new_calls:
+            if self.max_new_calls is not None and self.new_calls >= self.max_new_calls:
                 self.budget_skipped += 1
                 return row
             if time.monotonic() - self.started_at >= self.max_elapsed_seconds:
@@ -424,6 +424,29 @@ def _queue(worker):
     return json.loads(worker.s3.get_object(Bucket=worker.bucket, Key=QUEUE + ".json")["Body"].read())
 
 
+def window_seconds(now, next_starts):
+    """Leave a minute for the final cache checkpoint, metrics and job teardown."""
+    return max(0, min(next_starts) - now - 60)
+
+
+def process_window(worker):
+    """Visit each initial range at most once. Leave failed records for another run."""
+    manifest = _queue(worker)
+    remaining = len(manifest["ranges"])
+    worker.pending, worker.total = manifest.get("pending"), manifest.get("total")
+    if not remaining or manifest.get("pause_until", 0) > time.time():
+        return process_batch(worker)
+    for _ in range(remaining):
+        if time.monotonic() >= worker.pacer.deadline:
+            worker.time_skipped += 1
+            break
+        remaining = process_batch(worker)
+        if (not remaining or worker.quota_exhausted or worker.time_skipped
+                or worker.budget_skipped or worker.pacer.pause_until):
+            break
+    return remaining
+
+
 def process_batch(worker):
     """Read one bounded S3 range. Successful cache writes survive interrupted runs."""
     manifest = _queue(worker)
@@ -442,14 +465,20 @@ def process_batch(worker):
     lines = data.rstrip(b"\n").split(b"\n")
     if len(data) != end - start + 1 or len(lines) > BATCH_SIZE:
         raise ValueError("Invalid pending description range")
+    before = worker.successful_calls + worker.cache_hits
+    failures = worker.failed_calls
     for line in lines:
+        if time.monotonic() >= worker.pacer.deadline:
+            worker.time_skipped += 1
+            ranges.insert(0, [start, end])
+            break
         worker.enrich({"description": json.loads(line)})
         if worker.quota_exhausted or worker.time_skipped or worker.budget_skipped:
             # Retry this range first. The cache skips completed descriptions.
             ranges.insert(0, [start, end])
             break
     else:
-        if worker.failed_calls:
+        if worker.failed_calls > failures:
             # A bad description must not block other batches.
             ranges.append([start, end])
     manifest["pause_until"] = worker.pacer.pause_until
@@ -457,7 +486,7 @@ def process_batch(worker):
         # Count each cached completion once, even across interrupted range retries.
         credits = manifest.setdefault("credits", {})
         previous = credits.pop(str(start), 0)
-        done = max(previous, worker.successful_calls + worker.cache_hits)
+        done = max(previous, worker.successful_calls + worker.cache_hits - before)
         if [start, end] in ranges:
             credits[str(start)] = done
         worker.pending -= done - previous

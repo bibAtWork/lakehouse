@@ -21,7 +21,7 @@ defs = Definitions(
         ),
         ScheduleDefinition(
             job=define_asset_job("screener_llm_refresh", selection=["screener_llm_enrichment"],
-                                 tags={"dagster/max_runtime": "600"}),
+                                 tags={"dagster/max_runtime": "3600"}),
             cron_schedule="15 * * * *", execution_timezone="UTC",
             default_status=DefaultScheduleStatus.RUNNING,
         ),

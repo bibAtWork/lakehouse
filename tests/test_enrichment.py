@@ -316,14 +316,14 @@ class PendingBatchTests(unittest.TestCase):
         with patch.object(enrichment.time, "monotonic", return_value=0), patch.object(
                 enrichment.time, "sleep") as sleep:
             pacer = enrichment.GeminiPacer(600)
-            pacer.throttle(self.quota("RequestsPerMinute", "60s"), False)
+            pacer.throttle(self.quota("RequestsPerMinute", "300s"), False)
             pacer.begin()
-            sleep.assert_called_once_with(60)
+            sleep.assert_called_once_with(300)
 
     def test_long_provider_delay_defers_batch_without_sleep_or_early_retry(self):
         self.publish(["pending"])
         error = self.quota("RequestsPerMinute", "12s")
-        error.headers["Retry-After"] = "90"
+        error.headers["Retry-After"] = "301"
         worker = enrichment.PropertyEnricher(self.store, "bucket", api_key="test")
         with patch.object(enrichment.time, "time", return_value=1000), patch.object(
                 enrichment.time, "sleep") as sleep, patch.object(
@@ -331,13 +331,50 @@ class PendingBatchTests(unittest.TestCase):
             self.assertEqual(enrichment.process_batch(worker), 1)
             sleep.assert_not_called()
             self.assertEqual(send.call_count, 1)
-            self.assertEqual(worker.pacer.pause_until, 1090)
-        with patch.object(enrichment.time, "time", return_value=1089):
+            self.assertEqual(worker.pacer.pause_until, 1301)
+        with patch.object(enrichment.time, "time", return_value=1300):
             self.assertEqual(enrichment.process_batch(self.worker()), 1)
             self.assertFalse(self.calls)
-        with patch.object(enrichment.time, "time", return_value=1090):
+        with patch.object(enrichment.time, "time", return_value=1301):
             self.assertEqual(enrichment.process_batch(self.worker()), 0)
             self.assertEqual(self.calls, ["pending"])
+
+    def test_window_excludes_cleanup_and_handles_late_starts(self):
+        self.assertEqual(enrichment.window_seconds(1000, [4600, 3700]), 2640)
+        self.assertEqual(enrichment.window_seconds(3650, [4600, 3700]), 0)
+        self.assertEqual(enrichment.window_seconds(3800, [4600, 3700]), 0)
+
+    def test_retry_cannot_cross_work_deadline(self):
+        with patch.object(enrichment.time, "monotonic", return_value=100), patch.object(
+                enrichment.time, "sleep") as sleep:
+            pacer = enrichment.GeminiPacer(400)
+            with self.assertRaises(enrichment.GeminiQuotaExceeded):
+                pacer.throttle(self.quota("RequestsPerMinute", "300s"), False)
+            sleep.assert_not_called()
+            self.assertEqual(enrichment.GeminiPacer(120).begin(), 20)
+
+    def test_window_processes_each_range_once_and_only_requeues_failure(self):
+        self.publish([str(n) for n in range(201)])
+        def model(text, *_):
+            self.calls.append(text)
+            if text == "5":
+                raise ValueError()
+            return {"facts": []}
+        worker = self.worker(model)
+        worker.max_new_calls = None
+        self.assertEqual(enrichment.process_window(worker), 1)
+        self.assertEqual((len(self.calls), worker.pending, worker.successful_calls), (201, 1, 200))
+        self.assertEqual(enrichment.process_window(self.worker()), 0)
+        self.assertEqual(self.calls[-1], "5")
+
+    def test_window_stops_at_deadline_and_resumes(self):
+        self.publish(["one", "two"])
+        worker = self.worker()
+        worker.pacer.deadline = 0
+        self.assertEqual(enrichment.process_window(worker), 1)
+        self.assertFalse(self.calls)
+        self.assertEqual(enrichment.process_window(self.worker()), 0)
+        self.assertEqual(self.calls, ["one", "two"])
 
     def test_partial_batch_does_not_double_count_hits(self):
         self.publish(["a", "a", "b", "c"])

@@ -5,7 +5,7 @@ This repository contains the Dagster asset code and configuration for the homela
 The daily real-estate pipeline consumes records already produced by the real-estate screener:
 
 - **Bronze**: `screener_bronze` pages the screener's read-only BI export, including its stored descriptions and detail-success timestamps, and archives the source records unchanged in `bronze/screener/date=YYYY-MM-DD/listings.jsonl`.
-- **LLM enrichment**: Silver queues one copy of each unfinished canonical description in SeaweedFS. A serial worker reads one byte range of at most 100 descriptions per run. It rechecks the cache before calling Gemini. Quota and time limits pause the batch. Other failures move the batch behind the remaining work. Two rotating files keep the previous queue readable during publication. Run Silver once before the first worker run or after changing the model or schema.
+- **LLM enrichment**: Silver queues one copy of each unfinished canonical description in SeaweedFS. A serial worker reads consecutive byte ranges of at most 100 descriptions each. It rechecks the cache before calling Gemini. Quota and time limits pause the batch. Other failures move the batch behind the remaining work. Two rotating files keep the previous queue readable during publication. Run Silver once before the first worker run or after changing the model or schema.
 - **Silver**: `screener_silver` groups listings and records their match evidence. It normalizes state prefixes, postcodes, street spellings and house-number suffixes. Silver also reads validated enrichment results from the cache and preserves the portal-derived values. Canonical properties, source identities and evidence are stored in `silver/screener/date=YYYY-MM-DD/properties.json`.
 - **Gold**: `screener_gold` stores aggregate KPI objects in `gold/screener/date=YYYY-MM-DD/kpis.json` and `gold/screener/current.json`, and publishes daily aggregate samples to VictoriaMetrics for Grafana. The BI objects include deduplicated asking-price-per-m² means and medians by first-seen month and three-digit postcode, quarterly postcode cohorts, and the number of newly seen properties in the last 24 hours. A 365-day asking-house-price mean includes only properties with a known house type; its count is published alongside it. Historical cohorts cover properties retained by the current screener export; they are not a complete record of removed listings or completed sales. No property address or URL is used as a metric label.
 
@@ -68,12 +68,16 @@ Any nonempty description is sent to Google's Gemini API when no completed result
 The model response is validated against exact quotes in that description; model JSON
 shape alone does not establish factual correctness. Successful results are cached by
 description SHA-256, model and schema version in SeaweedFS, avoiding repeat API calls
-for unchanged text. A completed response with no accepted facts is cached too; a failed or rate-limited response is never cached and is retried on a later LLM run. Silver marks completed rows even when no new fields were accepted. `SCREENER_LLM_MAX_NEW_CALLS` limits new descriptions to 100 per batch.
-The worker defaults to 600 seconds and Dagster monitors the same runtime limit.
+for unchanged text. A completed response with no accepted facts is cached too; a failed or rate-limited response is never cached and is retried on a later LLM run. Silver marks completed rows even when no new fields were accepted. `SCREENER_LLM_MAX_NEW_CALLS` optionally caps new descriptions per run.
+Each run visits each queued batch at most once. The worker stops requesting work
+60 seconds before the next scheduled Dagster job, including Bronze and BI.
+Late starts use the original scheduled time. The serial run coordinator prevents
+overlap even if shutdown is delayed. SCREENER_LLM_MAX_SECONDS can shorten the
+work window. Dagster monitors the run with a one-hour safety limit.
 Gemini requests start at least five seconds apart. HTTP 429 retries respect RetryInfo
 and numeric Retry-After, with a 60-second fallback and up to four attempts in total.
-Each retry waits at most 60 seconds inside the job. A longer provider delay ends
-this run and defers the queue to the first scheduled run after the delay expires.
+Each retry waits at most 300 seconds inside the job. A longer provider delay or
+one reaching the work deadline ends the run and preserves the cooldown in the queue.
 An explicit daily quota pauses the queue until midnight Pacific time, including
 across Silver refreshes. An unclassified 429 never implies a daily limit.
 VictoriaMetrics receives per-run aggregate counts under lakehouse_screener_enrichment_*
