@@ -1,4 +1,7 @@
 import importlib.util
+import io
+import json
+from datetime import datetime, timezone
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -93,8 +96,8 @@ class EnrichmentTests(unittest.TestCase):
         self.assertEqual(retry.successful_calls, 1)
 
     def test_http_429_has_a_distinct_error_after_bounded_retries(self):
-        error = HTTPError("https://example.test", 429, "quota", {}, None)
-        with patch.object(enrichment, "urlopen", side_effect=error), patch.object(enrichment.time, "sleep") as sleep:
+        errors = [HTTPError("https://example.test", 429, "quota", {}, None) for _ in range(4)]
+        with patch.object(enrichment, "urlopen", side_effect=errors), patch.object(enrichment.time, "sleep") as sleep:
             with self.assertRaises(enrichment.GeminiQuotaExceeded):
                 enrichment._gemini_facts("description", "test-key", "gemini-3.5-flash-lite")
         self.assertEqual(sleep.call_count, 3)
@@ -264,6 +267,60 @@ class PendingBatchTests(unittest.TestCase):
 
     def publish(self, descriptions):
         return enrichment.publish_pending(self.worker(), ({"description": t} for t in descriptions))
+
+    def quota(self, name, delay="12.5s"):
+        details = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": name}]},
+                   {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}]
+        error = HTTPError("https://example.test", 429, "quota", {},
+                          io.BytesIO(json.dumps({"error": {"details": details}}).encode()))
+        self.addCleanup(error.close)
+        return error
+
+    def test_daily_pause_survives_silver_and_resets_at_pacific_midnight(self):
+        for month, hour in [(7, 7), (12, 8)]:
+            reset = datetime(2026, month, 5, hour, tzinfo=timezone.utc).timestamp()
+            self.publish(["one"])
+            worker = enrichment.PropertyEnricher(self.store, "bucket", api_key="test")
+            with patch.object(enrichment.time, "time", return_value=reset - 300), patch.object(
+                    enrichment, "urlopen", side_effect=self.quota("GenerateRequestsPerDay")) as send:
+                enrichment.process_batch(worker)
+                self.assertEqual(send.call_count, 1)
+                self.assertEqual(worker.pacer.pause_until, reset)
+                self.publish(["one", "two"])
+                self.assertEqual(enrichment.process_batch(self.worker()), 1)
+                self.assertFalse(self.calls)
+            with patch.object(enrichment.time, "time", return_value=reset):
+                self.assertEqual(enrichment.process_batch(self.worker()), 0)
+                self.assertEqual(self.calls, ["one", "two"])
+                self.calls.clear()
+            self.store = MemoryS3()
+
+    def test_spacing_retry_delay_fallback_and_deadline(self):
+        with patch.object(enrichment.time, "monotonic", return_value=0), patch.object(
+                enrichment.time, "sleep") as sleep:
+            pacer = enrichment.GeminiPacer(80)
+            pacer.begin()
+            pacer.begin()
+            sleep.assert_called_with(5)
+            pacer.throttle(self.quota("TokensPerMinute"), False)
+            pacer.begin()
+            sleep.assert_called_with(12.5)
+            pacer.throttle(self.quota("RequestsPerMinute", "invalid"), False)
+            pacer.begin()
+            sleep.assert_called_with(60)
+            with self.assertRaises(enrichment.GeminiQuotaExceeded):
+                pacer.throttle(self.quota("RequestsPerMinute", "90s"), False)
+
+    def test_partial_batch_does_not_double_count_hits(self):
+        self.publish(["a", "a", "b", "c"])
+        for pending in (2, 1, 0):
+            worker = self.worker()
+            worker.max_new_calls = 1
+            enrichment.process_batch(worker)
+            self.assertEqual((worker.total, worker.pending), (3, pending))
+            self.assertIn(f"lakehouse_screener_enrichment_pending {pending}",
+                          enrichment.batch_metrics(worker))
 
     def test_only_unique_nonempty_unfinished_descriptions_are_queued(self):
         self.publish(["", None, "  ", "Küche", "Küche", "Haus"])

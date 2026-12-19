@@ -11,7 +11,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
 from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, record_full_addresses, removed_cohorts, split_current_and_history, summary
-from lakehouse.enrichment import PropertyEnricher, process_batch, publish_pending
+from lakehouse.enrichment import PropertyEnricher, batch_metrics, process_batch, publish_pending
 from lakehouse.offers import assign_property_ids, price_offers
 
 
@@ -166,6 +166,10 @@ def _publish_metrics(summary_data, history_data=None, previous_history=None, *, 
     if reconstructed_at is not None:
         timestamp_ms = int(reconstructed_at.timestamp() * 1000)
         lines = [f"{line} {timestamp_ms}" for line in lines]
+    _send_metrics(endpoint, lines)
+
+
+def _send_metrics(endpoint, lines):
     request = Request(endpoint, data=("\n".join(lines) + "\n").encode("utf-8"),
                       headers={"Content-Type": "text/plain"}, method="POST")
     with urlopen(request, timeout=15) as response:
@@ -205,14 +209,20 @@ def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult
     enricher = PropertyEnricher(
         s3, os.environ["S3_BUCKET"],
         max_new_calls=int(os.environ.get("SCREENER_LLM_MAX_NEW_CALLS", "100")),
-        max_elapsed_seconds=int(os.environ.get("SCREENER_LLM_MAX_SECONDS", "300")),
+        max_elapsed_seconds=int(os.environ.get("SCREENER_LLM_MAX_SECONDS", "600")),
     )
     remaining = process_batch(enricher)
+    if os.environ.get("VM_IMPORT_URL"):
+        _send_metrics(os.environ["VM_IMPORT_URL"], batch_metrics(enricher))
     context.log.info("LLM cache: %s successes, %s cache hits, %s failures, %s quota skips",
                      enricher.successful_calls, enricher.cache_hits,
                      enricher.failed_calls, enricher.quota_skipped)
     return MaterializeResult(metadata={
         "pending_batches": remaining,
+        "pending_descriptions": enricher.pending,
+        "total_descriptions": enricher.total,
+        "quota_events": enricher.pacer.limits,
+        "pause_until_seconds": enricher.pacer.pause_until,
         "eligible_properties": enricher.eligible_rows,
         "new_calls": enricher.new_calls,
         "successful_calls": enricher.successful_calls,
