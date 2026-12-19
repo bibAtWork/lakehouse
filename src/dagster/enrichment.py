@@ -16,6 +16,7 @@ from urllib.request import Request, urlopen
 
 
 SCHEMA_VERSION = 2
+MAX_BACKOFF_SECONDS = 60
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 PROPERTY_TYPES = {
@@ -202,7 +203,7 @@ def quota_details(error):
         reason = "daily"
     elif "perminute" in name:
         reason = "tokens_per_minute" if "token" in name else "requests_per_minute"
-    return reason, max(delays, default=60)
+    return reason, max(delays, default=MAX_BACKOFF_SECONDS)
 
 
 class GeminiPacer:
@@ -235,7 +236,8 @@ class GeminiPacer:
                 hour=0, minute=0, second=0, microsecond=0).timestamp()
             raise GeminiQuotaExceeded()
         self.next_start = max(self.next_start, time.monotonic() + delay)
-        if final or self.next_start >= self.deadline:
+        # Longer provider cooldowns belong in the persisted queue, not a sleeping job.
+        if final or delay > MAX_BACKOFF_SECONDS or self.next_start >= self.deadline:
             self.pause_until = time.time() + delay
             raise GeminiQuotaExceeded()
 

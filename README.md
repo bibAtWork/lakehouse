@@ -72,6 +72,8 @@ for unchanged text. A completed response with no accepted facts is cached too; a
 The worker defaults to 600 seconds and Dagster monitors the same runtime limit.
 Gemini requests start at least five seconds apart. HTTP 429 retries respect RetryInfo
 and numeric Retry-After, with a 60-second fallback and up to four attempts in total.
+Each retry waits at most 60 seconds inside the job. A longer provider delay ends
+this run and defers the queue to the first scheduled run after the delay expires.
 An explicit daily quota pauses the queue until midnight Pacific time, including
 across Silver refreshes. An unclassified 429 never implies a daily limit.
 VictoriaMetrics receives per-run aggregate counts under lakehouse_screener_enrichment_*
