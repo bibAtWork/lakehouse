@@ -4,6 +4,8 @@ The model proposes facts; this module decides which proposals may enter Silver.
 Bronze remains the unmodified screener export, and portal facts always win.
 """
 
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import hashlib
 import json
 import os
@@ -167,7 +169,79 @@ def validated_facts(description, payload):
             if len({str(claim["value"]) for claim in claims}) == 1}
 
 
-def _gemini_facts(description, api_key, model):
+class BatchDeadline(RuntimeError):
+    pass
+
+
+def quota_details(error):
+    """Only use structured metadata. Never export provider messages or inputs."""
+    try:
+        details = json.loads(error.read(65536))["error"]["details"]
+    except (ValueError, KeyError, TypeError, OSError):
+        details = []
+    identifiers = []
+    delays = []
+    for item in details if isinstance(details, list) else []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("@type", ""))
+        if kind.endswith("/google.rpc.RetryInfo"):
+            value = str(item.get("retryDelay", ""))
+            if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?s", value):
+                delays.append(float(value[:-1]))
+        if kind.endswith("/google.rpc.QuotaFailure"):
+            for v in item.get("violations") or []:
+                if isinstance(v, dict):
+                    identifiers.extend(str(v.get(k, "")) for k in ("quotaId", "quotaMetric"))
+    header = (error.headers or {}).get("Retry-After", "")
+    if header.isdigit():
+        delays.append(float(header))
+    name = "".join(identifiers).lower().replace("_", "")
+    reason = "unknown"
+    if "perday" in name:
+        reason = "daily"
+    elif "perminute" in name:
+        reason = "tokens_per_minute" if "token" in name else "requests_per_minute"
+    return reason, max(delays, default=60)
+
+
+class GeminiPacer:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.next_start = 0
+        self.pause_until = 0
+        self.requests = 0
+        self.limits = dict.fromkeys(("daily", "requests_per_minute", "tokens_per_minute", "unknown"), 0)
+
+    def begin(self):
+        now = time.monotonic()
+        if max(now, self.next_start) >= self.deadline:
+            raise BatchDeadline()
+        if self.next_start > now:
+            time.sleep(self.next_start - now)
+        now = time.monotonic()
+        if now >= self.deadline:
+            raise BatchDeadline()
+        self.next_start = now + 5
+        self.requests += 1
+        return min(90, self.deadline - now)
+
+    def throttle(self, error, final):
+        reason, delay = quota_details(error)
+        self.limits[reason] += 1
+        if reason == "daily":
+            now = datetime.fromtimestamp(time.time(), ZoneInfo("America/Los_Angeles"))
+            self.pause_until = (now + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0).timestamp()
+            raise GeminiQuotaExceeded()
+        self.next_start = max(self.next_start, time.monotonic() + delay)
+        if final or self.next_start >= self.deadline:
+            self.pause_until = time.time() + delay
+            raise GeminiQuotaExceeded()
+
+
+def _gemini_facts(description, api_key, model, pacer=None):
+    pacer = pacer or GeminiPacer(time.monotonic() + 600)
     body = {"systemInstruction": {"parts": [{"text": INSTRUCTIONS}]},
             "contents": [{"role": "user", "parts": [{"text": "DESCRIPTION:\n" + description}]}],
             "generationConfig": {"temperature": 0, "responseFormat": {"text": {
@@ -178,16 +252,18 @@ def _gemini_facts(description, api_key, model):
                       method="POST")
     for attempt in range(4):
         try:
-            with urlopen(request, timeout=90) as response:
+            with urlopen(request, timeout=pacer.begin()) as response:
                 result = json.load(response)
             parts = result["candidates"][0]["content"]["parts"]
             return json.loads("".join(part.get("text", "") for part in parts))
         except HTTPError as error:
-            if error.code == 429 and attempt == 3:
-                raise GeminiQuotaExceeded("Gemini property extraction failed (HTTP 429)") from None
-            if error.code not in {429, 500, 502, 503, 504} or attempt == 3:
+            if error.code == 429:
+                with error:
+                    pacer.throttle(error, attempt == 3)
+                continue
+            error.close()
+            if error.code not in {500, 502, 503, 504} or attempt == 3:
                 raise RuntimeError(f"Gemini property extraction failed (HTTP {error.code})") from None
-            time.sleep(2 ** attempt)
         except (KeyError, IndexError, ValueError) as error:
             raise RuntimeError("Gemini returned no valid structured property response") from error
     raise RuntimeError("Gemini property extraction retry limit reached")
@@ -195,7 +271,7 @@ def _gemini_facts(description, api_key, model):
 
 class PropertyEnricher:
     def __init__(self, s3, bucket, api_key=None, model=None, max_new_calls=100,
-                 max_elapsed_seconds=300, model_call=None, cache_only=False):
+                 max_elapsed_seconds=600, model_call=None, cache_only=False):
         self.s3 = s3
         self.bucket = bucket
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY")
@@ -214,7 +290,9 @@ class PropertyEnricher:
         self.max_elapsed_seconds = max_elapsed_seconds
         self.started_at = time.monotonic()
         self.time_skipped = 0
-        self.model_call = model_call or _gemini_facts
+        self.pacer = GeminiPacer(self.started_at + max_elapsed_seconds)
+        self.pending = self.total = None
+        self.model_call = model_call or (lambda *args: _gemini_facts(*args, pacer=self.pacer))
         if not re.fullmatch(r"[a-zA-Z0-9_.-]+", self.model):
             raise ValueError("Invalid model identifier")
 
@@ -255,6 +333,9 @@ class PropertyEnricher:
             self.new_calls += 1
             try:
                 facts = validated_facts(description, self.model_call(description, self.api_key, self.model))
+            except BatchDeadline:
+                self.time_skipped += 1
+                return row
             except GeminiQuotaExceeded:
                 self.quota_exhausted = True
                 self.quota_skipped += 1
@@ -302,12 +383,14 @@ def _save_queue(worker, manifest):
 
 def publish_pending(worker, rows):
     """Silver publishes one compact file and byte ranges for the serial worker."""
+    all_digests = set()
     seen, ranges, body = set(), [], bytearray()
     for row in rows:
         text = row.get("description")
         if not isinstance(text, str) or not text.strip():
             continue
         digest = hashlib.sha256(text.encode()).hexdigest()
+        all_digests.add(digest)
         if digest in seen or completed(row, worker.model, digest):
             continue
         if len(seen) % BATCH_SIZE == 0:
@@ -328,6 +411,9 @@ def publish_pending(worker, rows):
     worker.s3.put_object(Bucket=worker.bucket, Key=f"{QUEUE}-{slot}.jsonl",
                          Body=bytes(body), ContentType="application/x-ndjson")
     _save_queue(worker, {"slot": slot, "ranges": ranges, "model": worker.model,
+                         "pending": len(seen), "total": len(all_digests),
+                         "pause_until": current.get("pause_until", 0)
+                         if current.get("model") == worker.model else 0,
                          "schema": SCHEMA_VERSION})
     return len(seen)
 
@@ -342,6 +428,10 @@ def process_batch(worker):
     if manifest["model"] != worker.model or manifest["schema"] != SCHEMA_VERSION:
         raise ValueError("Rebuild Silver before using a new enrichment model or schema")
     ranges = manifest["ranges"]
+    worker.pending, worker.total = manifest.get("pending"), manifest.get("total")
+    if manifest.get("pause_until", 0) > time.time():
+        worker.pacer.pause_until = manifest["pause_until"]
+        return len(ranges)
     if not ranges:
         return 0
     start, end = ranges.pop(0)
@@ -360,5 +450,26 @@ def process_batch(worker):
         if worker.failed_calls:
             # A bad description must not block other batches.
             ranges.append([start, end])
+    manifest["pause_until"] = worker.pacer.pause_until
+    if worker.pending is not None:
+        # Count each cached completion once, even across interrupted range retries.
+        credits = manifest.setdefault("credits", {})
+        previous = credits.pop(str(start), 0)
+        done = max(previous, worker.successful_calls + worker.cache_hits)
+        if [start, end] in ranges:
+            credits[str(start)] = done
+        worker.pending -= done - previous
+        manifest["pending"] = worker.pending
     _save_queue(worker, manifest)
     return len(ranges)
+
+
+def batch_metrics(worker):
+    """Fixed aggregate series per materialization, without listing identifiers."""
+    values = {"successes": worker.successful_calls, "failures": worker.failed_calls,
+              "requests": worker.pacer.requests, "pause_until_seconds": worker.pacer.pause_until,
+              "time_skips": worker.time_skipped}
+    if worker.pending is not None:
+        values.update(pending=worker.pending, total=worker.total, observed_seconds=int(time.time()))
+    values.update({f'quota{{reason="{reason}"}}': n for reason, n in worker.pacer.limits.items()})
+    return [f"lakehouse_screener_enrichment_{key} {value}" for key, value in values.items()]

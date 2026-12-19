@@ -13,7 +13,7 @@ The regional BI baskets use PLZ3 as an approximation: Reutlingen `727`, Tübinge
 
 Silver keeps the original asking price and living area and adds `price_per_sqm_quality` with a status, reason, and calculated EUR/m² value. For ordinary residential price-per-m² comparisons, a plausible observation needs at least 20 m² of living area and a ratio from €500 to €20,000/m² (inclusive). Smaller areas, nonpositive values, and ratios outside that band are flagged rather than deleted. Missing price or area is marked `insufficient_data`. Gold price-per-m² averages and medians use only plausible observations and publish the excluded count; listing and price totals still include flagged rows. These bounds are data-quality heuristics, not assertions that an unusual property is impossible.
 
-`screener_bronze_refresh` archives the screener at 03:00 UTC. `screener_llm_refresh` fills the enrichment cache at 04:15 and then every three hours from 06:15 through 21:15 UTC. `screener_bi_refresh` builds Silver and Gold at 04:00 UTC; later LLM results enter the next daily BI snapshot. The screener remains the sole property-site collector. The lakehouse keeps dated snapshots so BI history does not depend on the metrics retention window.
+`screener_bronze_refresh` archives the screener at 03:00 UTC. `screener_llm_refresh` fills the enrichment cache hourly at :15 UTC. `screener_bi_refresh` builds Silver and Gold at 04:00 UTC; later LLM results enter the next daily BI snapshot. The screener remains the sole property-site collector. The lakehouse keeps dated snapshots so BI history does not depend on the metrics retention window.
 
 Silver records a stable `property_id` on each inventory property and keeps each portal's own
 price-change timeline in `offers`. The next live run reuses IDs from the latest live Silver
@@ -68,9 +68,15 @@ Any nonempty description is sent to Google's Gemini API when no completed result
 The model response is validated against exact quotes in that description; model JSON
 shape alone does not establish factual correctness. Successful results are cached by
 description SHA-256, model and schema version in SeaweedFS, avoiding repeat API calls
-for unchanged text. A completed response with no accepted facts is cached too; a failed or rate-limited response is never cached and is retried on a later LLM run. Silver marks completed rows even when no new fields were accepted. `SCREENER_LLM_MAX_NEW_CALLS` limits calls within the 100-description batch and
-`SCREENER_LLM_MAX_SECONDS` to 300 seconds; an in-flight request may extend the latter
-by its timeout. If Gemini returns HTTP 429 after bounded retries or either budget is exhausted, the LLM run retains uncached properties for the next attempt. Silver
+for unchanged text. A completed response with no accepted facts is cached too; a failed or rate-limited response is never cached and is retried on a later LLM run. Silver marks completed rows even when no new fields were accepted. `SCREENER_LLM_MAX_NEW_CALLS` limits new descriptions to 100 per batch.
+The worker defaults to 600 seconds and Dagster monitors the same runtime limit.
+Gemini requests start at least five seconds apart. HTTP 429 retries respect RetryInfo
+and numeric Retry-After, with a 60-second fallback and up to four attempts in total.
+An explicit daily quota pauses the queue until midnight Pacific time, including
+across Silver refreshes. An unclassified 429 never implies a daily limit.
+VictoriaMetrics receives per-run aggregate counts under lakehouse_screener_enrichment_*
+including distinct pending descriptions and quota reasons. Existing manifests
+gain progress totals on the next Silver publication. Unfinished work remains queued. Silver
 preserves their source fields and publishes the snapshot. Its `llm_cache_pending_properties` count shows how many canonical descriptions still lack a completed result. The `llm_enrichment.status=completed` marker in Silver records the model, schema version and description SHA-256, including successful responses with zero accepted fields; a changed description becomes eligible again. Dagster LLM-run metadata reports successful calls, cache hits, failed calls and skips.
 Other API failures retry on a later LLM run; missing credentials fail that run while Silver remains available. The cache and Silver evidence
 contain quoted property text and share the `lakehouse-data` bucket's access controls.
