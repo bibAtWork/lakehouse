@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -11,7 +12,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
 from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, record_full_addresses, removed_cohorts, split_current_and_history, summary
-from lakehouse.enrichment import PropertyEnricher, batch_metrics, process_batch, publish_pending
+from lakehouse.enrichment import PropertyEnricher, batch_metrics, process_window, publish_pending, window_seconds
 from lakehouse.offers import assign_property_ids, price_offers
 
 
@@ -204,14 +205,25 @@ def screener_bronze(context: AssetExecutionContext) -> MaterializeResult:
 
 @asset(group_name="real_estate", deps=["screener_silver"])
 def screener_llm_enrichment(context: AssetExecutionContext) -> MaterializeResult:
-    """Process at most one batch from the most recent Silver publication."""
+    """Run until the queue is drained, throttled or the next schedule is near."""
+    from dagster._utils.schedules import schedule_execution_time_iterator
+
     s3 = _s3()
+    # Anchor catch-up runs to their original tick, so a late run cannot take
+    # the next schedule's time slot. Manual launches use the actual start.
+    scheduled = context.run.tags.get(".dagster/scheduled_execution_time")
+    anchor = datetime.fromisoformat(scheduled).timestamp() if scheduled else time.time()
+    starts = [next(schedule_execution_time_iterator(
+        anchor + 1, schedule.cron_schedule, schedule.execution_timezone
+    )).timestamp() for schedule in context.repository_def.schedule_defs]
+    budget = window_seconds(time.time(), starts)
+    limit = os.environ.get("SCREENER_LLM_MAX_NEW_CALLS")
     enricher = PropertyEnricher(
         s3, os.environ["S3_BUCKET"],
-        max_new_calls=int(os.environ.get("SCREENER_LLM_MAX_NEW_CALLS", "100")),
-        max_elapsed_seconds=int(os.environ.get("SCREENER_LLM_MAX_SECONDS", "600")),
+        max_new_calls=int(limit) if limit else None,
+        max_elapsed_seconds=min(budget, int(os.environ.get("SCREENER_LLM_MAX_SECONDS", "3540"))),
     )
-    remaining = process_batch(enricher)
+    remaining = process_window(enricher)
     if os.environ.get("VM_IMPORT_URL"):
         _send_metrics(os.environ["VM_IMPORT_URL"], batch_metrics(enricher))
     context.log.info("LLM cache: %s successes, %s cache hits, %s failures, %s quota skips",
