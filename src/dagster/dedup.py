@@ -36,24 +36,36 @@ PROJECT_OFFER = re.compile(
 )
 
 
-# The screener names the portal's type. None leaves "other" open for title or model evidence.
-SCREENER_PROPERTY_TYPES = {
+def decode_bronze_listings(payload):
+    """Split NDJSON on its record delimiter, preserving Unicode inside descriptions.
+
+    The portal's house type is set aside as portal_property_type so duplicate matching does not
+    see it: only some providers state one. apply_portal_types adds it back afterwards.
+    """
+    rows = [json.loads(line) for line in payload.split(b"\n") if line.strip()]
+    for row in rows:
+        if "property_type" in row:
+            row["portal_property_type"] = row.pop("property_type")
+    return rows
+
+
+# Portal names that differ from Silver's. "other" says nothing, so title or model evidence may.
+PORTAL_PROPERTY_TYPES = {
     "single_family_house": "detached_house", "bungalow": "detached_house",
     "villa": "detached_house", "farmhouse": "detached_house", "other": None,
 }
 
 
-def decode_bronze_listings(payload):
-    """Split NDJSON on its record delimiter, preserving Unicode inside descriptions.
-
-    Screener house types are renamed to the Silver vocabulary; Bronze keeps the original.
-    """
-    rows = [json.loads(line) for line in payload.split(b"\n") if line.strip()]
-    for row in rows:
-        kind = row.get("property_type")
-        if kind in SCREENER_PROPERTY_TYPES:
-            row["property_type"] = SCREENER_PROPERTY_TYPES[kind]
-    return rows
+def apply_portal_types(listings):
+    """Classify matched listings by the portal's house type, where it states one."""
+    result = []
+    for row in listings:
+        stated = row.get("portal_property_type")
+        kind = PORTAL_PROPERTY_TYPES.get(stated, stated)
+        if kind:
+            row = {**row, "property_type": kind, "property_type_source": "portal"}
+        result.append(row)
+    return result
 
 
 def classify_title_property_type(row):

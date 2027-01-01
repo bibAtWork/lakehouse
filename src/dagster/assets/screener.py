@@ -11,7 +11,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
-from lakehouse.dedup import annotate_price_per_sqm, classify_title_property_type, decode_bronze_listings, deduplicate, record_full_addresses, removed_cohorts, split_current_and_history, summary
+from lakehouse.dedup import annotate_price_per_sqm, apply_portal_types, classify_title_property_type, decode_bronze_listings, deduplicate, record_full_addresses, removed_cohorts, split_current_and_history, summary
 from lakehouse.enrichment import PropertyEnricher, batch_metrics, process_window, publish_pending, window_seconds
 from lakehouse.offers import assign_property_ids, price_offers
 
@@ -261,6 +261,9 @@ def build_silver(rows, snapshot_at, enricher=None, *, previous_ids=None, address
     offers = price_offers(historical, history_rows, snapshot_at)
     for listing_id, offer in price_offers(dataset, current_rows, snapshot_at).items():
         offers[listing_id] = {**offer, "combined_property_id": offers[listing_id]["property_id"]}
+    # Only now, so that matching above never depends on which provider states a type.
+    dataset["listings"] = apply_portal_types(dataset["listings"])
+    historical["listings"] = apply_portal_types(historical["listings"])
     enrich = enricher.enrich if enricher else lambda row: row
     dataset["listings"] = [annotate_price_per_sqm(enrich(row))
                            for row in dataset["listings"]]
