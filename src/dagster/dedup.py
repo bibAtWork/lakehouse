@@ -36,23 +36,16 @@ PROJECT_OFFER = re.compile(
 )
 
 
-# The screener names the portal's type. None leaves "other" open for title or model evidence.
-SCREENER_PROPERTY_TYPES = {
-    "single_family_house": "detached_house", "bungalow": "detached_house",
-    "villa": "detached_house", "farmhouse": "detached_house", "other": None,
-}
-
-
 def decode_bronze_listings(payload):
     """Split NDJSON on its record delimiter, preserving Unicode inside descriptions.
 
-    Screener house types are renamed to the Silver vocabulary; Bronze keeps the original.
+    The portal's house type is set aside as portal_property_type. Duplicate matching treats a
+    typed and an untyped copy of one house differently, so using it there loses matches.
     """
     rows = [json.loads(line) for line in payload.split(b"\n") if line.strip()]
     for row in rows:
-        kind = row.get("property_type")
-        if kind in SCREENER_PROPERTY_TYPES:
-            row["property_type"] = SCREENER_PROPERTY_TYPES[kind]
+        if "property_type" in row:
+            row["portal_property_type"] = row.pop("property_type")
     return rows
 
 

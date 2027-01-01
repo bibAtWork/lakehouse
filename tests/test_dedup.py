@@ -27,12 +27,9 @@ REPOST_DESCRIPTION = (
 
 
 class DedupTests(unittest.TestCase):
-    def test_screener_house_types_are_renamed_to_silver_types(self):
-        stated = ["single_family_house", "bungalow", "villa", "farmhouse", "other",
-                  "multi_family_house", "apartment", None]
-        payload = "\n".join(json.dumps({"property_type": kind}) for kind in stated).encode()
-        self.assertEqual([row["property_type"] for row in dedup.decode_bronze_listings(payload)],
-                         ["detached_house"] * 4 + [None, "multi_family_house", "apartment", None])
+    def test_portal_house_type_is_set_aside_from_silver_matching(self):
+        row = dedup.decode_bronze_listings(json.dumps({"property_type": "single_family_house"}).encode())[0]
+        self.assertEqual(row, {"portal_property_type": "single_family_house"})
 
     def test_same_portal_reposts_form_one_group_with_independent_prices(self):
         ads = [
