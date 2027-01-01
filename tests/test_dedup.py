@@ -27,6 +27,13 @@ REPOST_DESCRIPTION = (
 
 
 class DedupTests(unittest.TestCase):
+    def test_screener_house_types_are_renamed_to_silver_types(self):
+        stated = ["single_family_house", "bungalow", "villa", "farmhouse", "other",
+                  "multi_family_house", "apartment", None]
+        payload = "\n".join(json.dumps({"property_type": kind}) for kind in stated).encode()
+        self.assertEqual([row["property_type"] for row in dedup.decode_bronze_listings(payload)],
+                         ["detached_house"] * 4 + [None, "multi_family_house", "apartment", None])
+
     def test_same_portal_reposts_form_one_group_with_independent_prices(self):
         ads = [
             row(1, title="Einfamilienhaus", description=REPOST_DESCRIPTION, living_area_m2=120,
