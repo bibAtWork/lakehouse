@@ -31,6 +31,12 @@ class DedupTests(unittest.TestCase):
         row = dedup.decode_bronze_listings(json.dumps({"property_type": "single_family_house"}).encode())[0]
         self.assertEqual(row, {"portal_property_type": "single_family_house"})
 
+    def test_portal_house_type_is_applied_under_silver_names(self):
+        rows = [{"portal_property_type": kind} for kind in
+                ("single_family_house", "villa", "multi_family_house", "apartment", "other", None)]
+        self.assertEqual([row.get("property_type") for row in dedup.apply_portal_types(rows)],
+                         ["detached_house", "detached_house", "multi_family_house", "apartment", None, None])
+
     def test_same_portal_reposts_form_one_group_with_independent_prices(self):
         ads = [
             row(1, title="Einfamilienhaus", description=REPOST_DESCRIPTION, living_area_m2=120,
